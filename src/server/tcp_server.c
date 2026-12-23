@@ -97,6 +97,7 @@ static void *client_thread(void *arg)
     char username[MAX_USERNAME_LEN];
 
     int logged_in = 0;
+    int abnormal_disconnect = 1;    /* 默认按异常断开处理，收到 QUIT 时置 0 */
     username[0] = '\0';
 
     for (;;) {
@@ -126,6 +127,7 @@ static void *client_thread(void *arg)
                 printf("[TCP] 回复失败，断开 %s:%u\n", ip, client_port);
             }
             printf("[TCP] 客户端主动退出: %s:%u\n", ip, client_port);
+            abnormal_disconnect = 0;
             break;
         }
 
@@ -311,13 +313,17 @@ static void *client_thread(void *arg)
     if (logged_in) {
         int removed = client_manager_logout_by_fd(manager, fd);
         if (removed) {
-            printf("[TCP] 用户 %s 下线 (在线用户数 %d/%d)\n",
-                   username, client_manager_get_user_count(manager),
-                   MAX_CLIENTS);
+            printf("[TCP] 用户 %s %s (在线用户数 %d/%d)\n",
+                   username, abnormal_disconnect ? "异常断开" : "下线",
+                   client_manager_get_user_count(manager), MAX_CLIENTS);
             ChatMessage event;
-            chat_message_init(&event, CHAT_MSG_LOGOUT, username, "", "");
+            chat_message_init(&event,
+                              abnormal_disconnect ? CHAT_MSG_LOGOUT_ABNORMAL
+                                                  : CHAT_MSG_LOGOUT,
+                              username, "", "");
             enqueue_event(ctx, &event);
-            printf("[TCP] 下线事件入队: %s\n", username);
+            printf("[TCP] %s事件入队: %s\n",
+                   abnormal_disconnect ? "异常掉线" : "下线", username);
         } else {
             /* 用户已被心跳检测线程清理，避免重复广播下线事件 */
             printf("[TCP] 用户 %s 已由心跳检测清理，跳过重复下线事件\n",

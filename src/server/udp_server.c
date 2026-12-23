@@ -142,9 +142,10 @@ static void *udp_heartbeat_check_thread(void *arg)
                 printf("[心跳检测] 用户 %s 超过 %d+%d 秒未心跳，确认离线并清理用户\n",
                        ev->username, HEARTBEAT_TIMEOUT_SEC,
                        HEARTBEAT_GRACE_SEC);
-                /* 将离线事件放入广播队列与日志队列，通知其他在线用户 */
+                /* 将异常掉线事件放入广播队列与日志队列，通知其他在线用户并记录日志 */
                 ChatMessage msg;
-                chat_message_init(&msg, CHAT_MSG_LOGOUT, ev->username, "", "");
+                chat_message_init(&msg, CHAT_MSG_LOGOUT_ABNORMAL,
+                                  ev->username, "", "");
                 message_queue_push(udp->server->log_queue, &msg);
                 message_queue_push(udp->server->chat_queue, &msg);
             } else {

@@ -67,7 +67,8 @@ void *broadcast_thread(void *arg)
             break;
 
         case CHAT_MSG_LOGOUT:
-            /* 下线通知：广播给剩余在线用户 */
+        case CHAT_MSG_LOGOUT_ABNORMAL:
+            /* 下线/异常掉线通知：广播给剩余在线用户 */
             snprintf(line, sizeof(line), "%s|%s_LEAVE",
                      PROTO_RESP_NOTICE, msg.sender);
             client_manager_broadcast(ctx->manager, line, -1);

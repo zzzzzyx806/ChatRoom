@@ -36,4 +36,12 @@ int logger_start(Logger *logger, MessageQueue *queue, const char *log_path);
  */
 void logger_stop(Logger *logger);
 
+/*
+ * 直接向日志文件追加一条系统日志（带时间戳的 [系统] 行）。
+ * 使用 O_APPEND 单次 write 写入，供主进程记录服务器启停、子进程异常退出与重启，
+ * 以及子进程启动/退出等跨进程生命周期事件；必要时自动创建 logs 目录。
+ * 成功返回 ERR_OK。
+ */
+int logger_append_system(const char *log_path, const char *fmt, ...);
+
 #endif /* CHATROOM_LOGGER_H */

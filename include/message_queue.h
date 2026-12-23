@@ -15,11 +15,12 @@
  */
 
 typedef enum {
-    CHAT_MSG_GROUP = 1,     /* 群聊消息 */
-    CHAT_MSG_PRIVATE,       /* 私聊消息 */
-    CHAT_MSG_LOGIN,         /* 用户上线 */
-    CHAT_MSG_LOGOUT,        /* 用户下线 */
-    CHAT_MSG_SYSTEM         /* 系统事件（发送失败等日志） */
+    CHAT_MSG_GROUP = 1,         /* 群聊消息 */
+    CHAT_MSG_PRIVATE,           /* 私聊消息 */
+    CHAT_MSG_LOGIN,             /* 用户上线 */
+    CHAT_MSG_LOGOUT,            /* 用户正常下线 */
+    CHAT_MSG_LOGOUT_ABNORMAL,   /* 用户异常掉线（心跳超时/连接异常断开） */
+    CHAT_MSG_SYSTEM             /* 系统事件（发送失败等日志） */
 } ChatMessageType;
 
 typedef struct {

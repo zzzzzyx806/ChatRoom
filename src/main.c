@@ -10,9 +10,10 @@
 
 #include "chat_core.h"
 #include "common.h"
+#include "logger.h"
 
 /*
- * 服务端入口（Phase 6：多进程架构）。
+ * 服务端入口（Phase 6 多进程架构 + Phase 9 生命周期日志）。
  * 用法：./chat_server [port]
  *
  * 主进程职责：
@@ -20,6 +21,7 @@
  *   - waitpid() 监控子进程，区分正常退出与异常退出
  *   - 子进程异常退出时按间隔等待并自动重启，超过重启次数上限后放弃
  *   - 捕获 SIGINT / SIGTERM，向子进程转发 SIGTERM，等待回收后正常退出
+ *   - 将服务器启动/关闭、子进程异常退出与重启写入日志文件
  * 所有服务线程均在子进程 chat_core() 中创建，满足“先创建子进程，再创建线程”。
  */
 
@@ -136,12 +138,18 @@ int main(int argc, char *argv[])
 
     printf("[主进程] 启动成功 pid=%d，最大重启次数=%d，重启间隔=%d 秒\n",
            (int)getpid(), CHILD_MAX_RESTARTS, CHILD_RESTART_INTERVAL_SEC);
+    logger_append_system(LOG_FILE_PATH,
+                         "服务器启动: 主进程 pid=%d, TCP 端口=%u, UDP 端口=%u",
+                         (int)getpid(), (unsigned int)port, UDP_PORT);
 
     int restart_count = 0;
 
     for (;;) {
         if (g_stop_requested) {
             printf("[主进程] 收到退出信号，主进程退出\n");
+            logger_append_system(LOG_FILE_PATH,
+                                 "服务器关闭: 主进程 pid=%d 收到停止信号",
+                                 (int)getpid());
             return EXIT_SUCCESS;
         }
 
@@ -149,6 +157,9 @@ int main(int argc, char *argv[])
         pid_t child_pid = fork();
         if (child_pid < 0) {
             perror("fork");
+            logger_append_system(LOG_FILE_PATH,
+                                 "服务器异常关闭: 主进程 pid=%d fork 失败",
+                                 (int)getpid());
             return EXIT_FAILURE;
         }
 
@@ -167,6 +178,10 @@ int main(int argc, char *argv[])
         int reaped = wait_child(child_pid, &status);
         if (!reaped || g_stop_requested) {
             printf("[主进程] 工作子进程已回收，主进程正常退出\n");
+            logger_append_system(LOG_FILE_PATH,
+                                 "服务器关闭: 主进程 pid=%d 收到停止信号，"
+                                 "已回收工作子进程 pid=%d",
+                                 (int)getpid(), (int)child_pid);
             return EXIT_SUCCESS;
         }
 
@@ -175,17 +190,30 @@ int main(int argc, char *argv[])
             int exit_code = WEXITSTATUS(status);
             if (exit_code == EXIT_SUCCESS) {
                 printf("[主进程] 工作子进程正常退出 (exit=0)，不再重启\n");
+                logger_append_system(LOG_FILE_PATH,
+                                     "服务器关闭: 主进程 pid=%d，"
+                                     "工作子进程 pid=%d 正常退出",
+                                     (int)getpid(), (int)child_pid);
                 return EXIT_SUCCESS;
             }
             printf("[主进程] 工作子进程异常退出 (exit=%d)\n", exit_code);
+            logger_append_system(LOG_FILE_PATH,
+                                 "工作子进程异常退出: pid=%d, exit=%d",
+                                 (int)child_pid, exit_code);
         } else if (WIFSIGNALED(status)) {
             /* 异常退出判断：被信号终止 */
             int sig = WTERMSIG(status);
             printf("[主进程] 工作子进程被信号终止 (signal=%d: %s)\n",
                    sig, strsignal(sig));
+            logger_append_system(LOG_FILE_PATH,
+                                 "工作子进程异常退出: pid=%d, signal=%d (%s)",
+                                 (int)child_pid, sig, strsignal(sig));
         } else {
             printf("[主进程] 工作子进程异常结束 (status=0x%x)\n",
                    (unsigned int)status);
+            logger_append_system(LOG_FILE_PATH,
+                                 "工作子进程异常退出: pid=%d, status=0x%x",
+                                 (int)child_pid, (unsigned int)status);
         }
 
         /* 重启次数限制 */
@@ -193,15 +221,26 @@ int main(int argc, char *argv[])
             fprintf(stderr,
                     "[主进程] 已达到最大重启次数 %d，不再重启工作子进程\n",
                     CHILD_MAX_RESTARTS);
+            logger_append_system(LOG_FILE_PATH,
+                                 "服务器停止: 主进程 pid=%d 达到最大重启次数 %d，"
+                                 "不再重启工作子进程",
+                                 (int)getpid(), CHILD_MAX_RESTARTS);
             return EXIT_FAILURE;
         }
 
         restart_count++;
         printf("[主进程] %d 秒后第 %d/%d 次重启工作子进程...\n",
                CHILD_RESTART_INTERVAL_SEC, restart_count, CHILD_MAX_RESTARTS);
+        logger_append_system(LOG_FILE_PATH,
+                             "工作子进程自动重启: 第 %d/%d 次，等待 %d 秒",
+                             restart_count, CHILD_MAX_RESTARTS,
+                             CHILD_RESTART_INTERVAL_SEC);
 
         if (!wait_restart_interval(CHILD_RESTART_INTERVAL_SEC)) {
             printf("[主进程] 等待期间收到退出信号，主进程退出\n");
+            logger_append_system(LOG_FILE_PATH,
+                                 "服务器关闭: 主进程 pid=%d 在重启等待期间"
+                                 "收到停止信号", (int)getpid());
             return EXIT_SUCCESS;
         }
     }

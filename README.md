@@ -32,9 +32,13 @@ ChatRoom/
 │   ├── server/           服务端实现（tcp_server.c、udp_server.c、chat_core.c、broadcast.c、logger.c）
 │   ├── client/           客户端实现（main.c、udp_client.c、client_ui.c）
 │   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c、time_util.c）
-├── scripts/              启动/测试脚本
-├── logs/                 运行日志目录
-├── Makefile
+├── scripts/
+│   ├── start.sh          启动服务器（PID 文件、重复启动检查）
+│   ├── stop.sh           停止服务器（优雅退出、超时强制终止、清理 PID）
+│   └── status.sh         查看服务器运行状态（PID 文件校验）
+├── logs/                 运行日志目录（chatroom.log、server_stdout.log、chat_server.pid）
+├── build/                编译中间文件目录（.o 与 .d 头文件依赖，make clean 清理）
+├── Makefile              分模块编译、头文件依赖、pthread 链接、make all/clean
 └── README.md
 ```
 
@@ -61,11 +65,13 @@ ChatRoom/
 ## 构建
 
 ```bash
-make            # 同时构建 chat_server 与 chat_client
+make            # make all：同时构建 chat_server 与 chat_client
 make server     # 仅构建服务端
 make client     # 仅构建客户端
-make clean      # 清理可执行文件
+make clean      # 清理 build/、chat_server 与 chat_client
 ```
+
+Makefile 采用分模块编译：每个 `.c` 生成 `build/obj/` 下对应的 `.o`；编译时使用 `-MMD -MP` 自动生成头文件依赖（`.d` 文件），修改头文件后 `make` 会自动重编译受影响的模块；连接阶段使用 `-pthread` 链接 pthread 库。
 
 ## 运行（Phase 4 聊天室核心业务）
 
@@ -87,7 +93,7 @@ make clean      # 清理可执行文件
 | 群聊 | `MSG|<内容>`（客户端直接输入普通文本会自动包装） | 向所有在线用户（含发送者）广播 `MSG|<发送者>|<内容>` |
 | 私聊 | `PRIVATE|<目标用户>|<内容>` | 仅目标用户收到 `PRIVATE|<发送者>|<内容>` |
 | 查询在线用户 | `LIST` | 回复 `USERLIST|<用户1>,<用户2>,...` |
-| 退出 | `QUIT`（或输入 `quit` / EOF） | 回复 `BYE`，并向他人在线用户广播 `NOTICE|<username>_LEAVE` |
+| 退出 | `QUIT`（或输入 `quit` / EOF） | 回复 `BYE`，并向其他在线用户广播 `NOTICE|<username>_LEAVE` |
 
 非法消息处理（不影响连接继续使用）：
 
@@ -148,6 +154,35 @@ make clean      # 清理可执行文件
 - 退出流程：停止 UDP 心跳线程（`pthread_join` 并关闭 UDP Socket）→ `pthread_join` 回收 TCP 接收线程 → 关闭 TCP Socket → 销毁互斥锁/条件变量
 - 服务器异常断开时客户端打印 `[连接] 服务器异常断开，连接已关闭`，清理所有线程后以非 0 状态退出
 
+## Shell 脚本与生命周期日志（Phase 9）
+
+Shell 脚本位于 `scripts/`，在项目根目录下运行（Windows 检出如无执行权限，先执行 `chmod +x scripts/*.sh`）：
+
+```bash
+./scripts/start.sh [port]   # 启动服务器（默认端口 9000），PID 写入 logs/chat_server.pid
+./scripts/status.sh         # 查看主进程与工作子进程状态
+./scripts/stop.sh           # 发送 SIGTERM 优雅停止，超时强制终止并清理 PID 文件
+```
+
+- **PID 文件**：`logs/chat_server.pid` 记录主进程 PID
+- **重复启动处理**：`start.sh` 发现 PID 文件对应进程仍在运行时拒绝启动并提示已运行；PID 文件过期时自动清理后启动
+- **状态查看**：`status.sh` 校验 `/proc/<pid>/comm` 为 `chat_server`，并显示主进程/工作子进程 PID；PID 文件不存在、损坏或过期返回非 0
+- **停止处理**：`stop.sh` 优先 `SIGTERM` 优雅停止（主进程转发 `SIGTERM` 给工作子进程并回收），等待超时后强制终止并清理残留子进程，最后删除 PID 文件
+
+日志文件 `logs/chatroom.log` 统一记录：
+
+| 事件 | 日志标记 | 示例 |
+| --- | --- | --- |
+| 服务器启动/关闭 | `[系统]` | `服务器启动: 主进程 pid=..., TCP 端口=..., UDP 端口=9001` / `服务器关闭: 主进程 pid=... 收到停止信号...` |
+| 工作子进程启动/退出 | `[系统]` | `工作子进程启动: pid=...` / `工作子进程异常退出: pid=..., signal=9 (Killed)` / `工作子进程自动重启: 第 1/3 次，等待 2 秒` |
+| 用户登录 | `[上线]` | `用户 Alice 上线` |
+| 用户正常退出 | `[下线]` | `用户 Bob 下线` |
+| 用户异常掉线 | `[异常掉线]` | `用户 Bob 异常掉线`（心跳超时或 TCP 连接未发送 QUIT 直接断开） |
+| 群聊/私聊消息 | `[群聊]` / `[私聊]` | `[群聊] Alice: 内容` / `[私聊] Alice -> Bob: 内容` |
+| 服务端系统事件 | `[系统]` | 心跳疑似掉线、私聊发送失败等 |
+
+主进程通过 `logger_append_system()` 使用 `O_APPEND` 单次 `write` 直接追加跨进程生命周期日志；客户端/服务端业务日志仍由日志线程消费日志队列写入。
+
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
@@ -158,3 +193,4 @@ make clean      # 清理可执行文件
 - Phase 6：多进程架构完成（主进程 `fork()` 创建工作子进程执行 `chat_core()`；`waitpid()` 监控并区分正常/异常退出；异常退出按间隔自动重启并限制重启次数；捕获 `SIGINT`/`SIGTERM` 终止回收子进程后正常退出；先创建子进程再在子进程内创建线程）。
 - Phase 7：UDP 心跳与掉线检测完成（服务端 UDP Socket 绑定 9001、UDP 接收线程解析并验证 `session_id` 心跳、更新 `CLOCK_MONOTONIC` 最后心跳时间并保存客户端 UDP 地址；心跳检测线程每 2 秒检查，超 15 秒标记疑似掉线、再宽限 10 秒确认离线并清理用户，通过广播队列通知其他在线用户；客户端登录后启动 UDP 心跳线程每 5 秒发送心跳，退出时置位退出标志、回收线程并关闭 UDP Socket）。
 - Phase 8：客户端完善完成（主线程命令交互，TCP 接收线程与 UDP 心跳线程；支持 `/list`、`/all <内容>`、`/to <用户名> <内容>`、`/quit`、`/help` 命令并兼容旧命令；通过 `client_ui.c` 互斥锁统一主线程/接收线程/心跳线程的终端行级输出；连接状态使用互斥锁 + 条件变量同步，主线程使用 `poll()` 超时检测服务器异常断开并快速退出；退出时按顺序停止 UDP 线程、join TCP 接收线程并回收资源）。
+- Phase 9：日志、Shell 与 Makefile 完成（`start.sh`/`stop.sh`/`status.sh` 实现启动、停止、状态查看与 PID 文件管理，处理重复启动和过期 PID；日志记录服务器启动/关闭、工作子进程异常退出与自动重启、用户登录/正常退出/异常掉线、群聊与私聊消息；Makefile 实现分模块编译、`-MMD -MP` 头文件依赖、pthread 链接、`all`/`clean` 目标）。

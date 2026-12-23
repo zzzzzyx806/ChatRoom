@@ -1,10 +1,13 @@
 #include "logger.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "common.h"
 
@@ -37,6 +40,10 @@ static void write_log_message(FILE *file, const ChatMessage *msg)
         break;
     case CHAT_MSG_LOGOUT:
         fprintf(file, "[%s] [下线] 用户 %s 下线\n", timebuf, msg->sender);
+        break;
+    case CHAT_MSG_LOGOUT_ABNORMAL:
+        fprintf(file, "[%s] [异常掉线] 用户 %s 异常掉线\n",
+                timebuf, msg->sender);
         break;
     case CHAT_MSG_SYSTEM:
         fprintf(file, "[%s] [系统] %s\n", timebuf, msg->content);
@@ -106,4 +113,44 @@ void logger_stop(Logger *logger)
         logger->file = NULL;
     }
     logger->started = 0;
+}
+
+int logger_append_system(const char *log_path, const char *fmt, ...)
+{
+    if (log_path == NULL || fmt == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    if (mkdir("logs", 0755) < 0 && errno != EEXIST) {
+        return ERR_IO;
+    }
+
+    char detail[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(detail, sizeof(detail), fmt, ap);
+    va_end(ap);
+
+    char timebuf[32];
+    format_time(time(NULL), timebuf, sizeof(timebuf));
+
+    char line[768];
+    int len = snprintf(line, sizeof(line), "[%s] [系统] %s\n",
+                       timebuf, detail);
+    if (len <= 0 || (size_t)len >= sizeof(line)) {
+        len = (int)sizeof(line) - 1;
+    }
+
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return ERR_IO;
+    }
+
+    /* O_APPEND + 单次 write，尽量保证父子进程追加的整行日志不交错 */
+    ssize_t written = write(fd, line, (size_t)len);
+    close(fd);
+    if (written != (ssize_t)len) {
+        return ERR_IO;
+    }
+    return ERR_OK;
 }
