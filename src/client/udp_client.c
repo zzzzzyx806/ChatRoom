@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "client_ui.h"
 #include "protocol.h"
 
 /* 以 100ms 为步长等待，便于客户端退出标志置 0 后快速结束线程 */
@@ -40,7 +41,7 @@ static void *heartbeat_thread(void *arg)
                                   (struct sockaddr *)&heartbeat->server_addr,
                                   sizeof(heartbeat->server_addr));
             if (sent < 0 && errno != EINTR && heartbeat->running) {
-                fprintf(stderr, "\n[心跳] 发送失败: %s\n", strerror(errno));
+                client_ui_print("[心跳] 发送失败: %s", strerror(errno));
             }
         }
 

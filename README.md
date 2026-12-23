@@ -19,6 +19,8 @@ ChatRoom/
 │   ├── client.h          客户端接口
 │   ├── tcp_server.h      TCP 监听与客户端处理线程
 │   ├── udp_server.h      UDP 心跳接收与心跳检测线程
+│   ├── udp_client.h      客户端 UDP 心跳线程
+│   ├── client_ui.h       客户端终端互斥输出与提示符管理
 │   ├── client_manager.h  用户管理模块
 │   ├── message_queue.h   消息队列模块
 │   ├── thread.h          线程 Matrix 管理
@@ -28,7 +30,7 @@ ChatRoom/
 ├── src/
 │   ├── main.c            服务端主进程入口（fork/waitpid/信号监控/自动重启）
 │   ├── server/           服务端实现（tcp_server.c、udp_server.c、chat_core.c、broadcast.c、logger.c）
-│   ├── client/           客户端实现（main.c、udp_client.c）
+│   ├── client/           客户端实现（main.c、udp_client.c、client_ui.c）
 │   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c、time_util.c）
 ├── scripts/              启动/测试脚本
 ├── logs/                 运行日志目录
@@ -126,6 +128,26 @@ make clean      # 清理可执行文件
 - **客户端 UDP 模块** `udp_client.c`：登录成功后从 `LOGIN_OK|<session_id>` 提取 `session_id`，创建独立 UDP Socket 与心跳线程，立即发送一次心跳，之后每 `HEARTBEAT_INTERVAL_SEC=5` 秒发送一次；退出时设置 `running` 退出标志，`pthread_join` 回收心跳线程后关闭 UDP Socket
 - **防重复下线事件**：TCP 处理线程发现用户已被心跳检测清理时不会再次广播下线通知
 
+## 客户端交互完善（Phase 8）
+
+客户端主线程、TCP 接收线程、UDP 心跳线程全部通过 `client_ui.c` 的行级互斥输出终端内容，避免多线程同时打印造成一行消息交错；交互式终端下维护 `> ` 提示符。
+
+| 客户端命令 | 功能 | 实际发送协议 |
+| --- | --- | --- |
+| `/list` | 查看在线用户 | `LIST` |
+| `/all <内容>` | 发送群聊消息 | `MSG|<内容>` |
+| `/to <用户名> <内容>` | 发送私聊消息（本地显示 `[私聊 -> 用户名] 内容` 回显） | `PRIVATE|<用户名>|<内容>` |
+| `/quit` | 退出聊天室 | `QUIT` |
+| `/help` | 显示帮助 | 仅本地输出 |
+
+同时兼容旧命令：普通文本自动作为群聊、`MSG|<内容>`、`PRIVATE|<用户名>|<内容>`、`LIST`、`quit`、`QUIT`；以 `/` 开头的未知命令仅在本地提示错误，不会发送到服务器。
+
+**线程退出同步与异常断开处理**：
+- TCP 接收线程使用互斥锁 + 条件变量维护 `connected` / `local_quit` 状态，收到 `BYE` 或连接关闭时置位状态并 `pthread_cond_broadcast` 唤醒
+- 主线程使用带 200ms 超时的 `poll()` 等待标准输入，期间周期性检查连接状态；服务器异常断开时可在约 0.2 秒内退出，不会阻塞在 `fgets()` 上
+- 退出流程：停止 UDP 心跳线程（`pthread_join` 并关闭 UDP Socket）→ `pthread_join` 回收 TCP 接收线程 → 关闭 TCP Socket → 销毁互斥锁/条件变量
+- 服务器异常断开时客户端打印 `[连接] 服务器异常断开，连接已关闭`，清理所有线程后以非 0 状态退出
+
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
@@ -135,3 +157,4 @@ make clean      # 清理可执行文件
 - Phase 5：消息队列与线程同步完成（`ChatMessage`/`MessageQueue` 循环队列，队列满/空阻塞处理，`pthread_mutex_t` + 条件变量同步，`pthread_cond_signal` 唤醒消费/生产，`pthread_cond_broadcast` 退出唤醒；广播队列与广播线程完成目标查找、定向/广播发送与失败日志；日志队列与日志线程完成聊天记录、上线/下线记录落盘）。
 - Phase 6：多进程架构完成（主进程 `fork()` 创建工作子进程执行 `chat_core()`；`waitpid()` 监控并区分正常/异常退出；异常退出按间隔自动重启并限制重启次数；捕获 `SIGINT`/`SIGTERM` 终止回收子进程后正常退出；先创建子进程再在子进程内创建线程）。
 - Phase 7：UDP 心跳与掉线检测完成（服务端 UDP Socket 绑定 9001、UDP 接收线程解析并验证 `session_id` 心跳、更新 `CLOCK_MONOTONIC` 最后心跳时间并保存客户端 UDP 地址；心跳检测线程每 2 秒检查，超 15 秒标记疑似掉线、再宽限 10 秒确认离线并清理用户，通过广播队列通知其他在线用户；客户端登录后启动 UDP 心跳线程每 5 秒发送心跳，退出时置位退出标志、回收线程并关闭 UDP Socket）。
+- Phase 8：客户端完善完成（主线程命令交互，TCP 接收线程与 UDP 心跳线程；支持 `/list`、`/all <内容>`、`/to <用户名> <内容>`、`/quit`、`/help` 命令并兼容旧命令；通过 `client_ui.c` 互斥锁统一主线程/接收线程/心跳线程的终端行级输出；连接状态使用互斥锁 + 条件变量同步，主线程使用 `poll()` 超时检测服务器异常断开并快速退出；退出时按顺序停止 UDP 线程、join TCP 接收线程并回收资源）。
