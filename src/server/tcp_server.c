@@ -11,11 +11,14 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "logger.h"
+#include "message_queue.h"
 #include "protocol.h"
+#include "server.h"
 
 typedef struct {
     int listen_fd;
-    ClientManager *manager;
+    ServerContext *server;
     int result;
 } AcceptArg;
 
@@ -56,15 +59,24 @@ int tcp_server_create_listener(uint16_t port)
     return fd;
 }
 
+/* 将同一条事件同时写入日志队列与广播队列 */
+static void enqueue_event(ServerContext *ctx, const ChatMessage *msg)
+{
+    message_queue_push(ctx->log_queue, msg);
+    message_queue_push(ctx->chat_queue, msg);
+}
+
 /*
- * 客户端处理线程：每个连接独立一个线程，负责登录、消息处理与资源回收。
- * 线程被设置为 detached，结束时自动释放线程资源。
+ * 客户端处理线程：每个连接独立一个线程，负责登录、业务解析与事件入队。
+ * 群聊、私聊、上下线通知均写入广播队列，由广播线程统一发送；
+ * 聊天记录与上下线记录写入日志队列，由日志线程统一落盘。
  */
 static void *client_thread(void *arg)
 {
     ClientArg *client = (ClientArg *)arg;
     int fd = client->client_fd;
-    ClientManager *manager = client->manager;
+    ServerContext *ctx = client->ctx;
+    ClientManager *manager = ctx->manager;
 
     char ip[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &client->addr.sin_addr, ip, sizeof(ip)) == NULL) {
@@ -84,7 +96,6 @@ static void *client_thread(void *arg)
     char username[MAX_USERNAME_LEN];
 
     int logged_in = 0;
-    int just_logged_in = 0;
     username[0] = '\0';
 
     for (;;) {
@@ -120,7 +131,6 @@ static void *client_thread(void *arg)
         if (strncmp(line, PROTO_CMD_LOGIN "|",
                     sizeof(PROTO_CMD_LOGIN "|") - 1) == 0) {
             const char *name = line + sizeof(PROTO_CMD_LOGIN "|") - 1;
-            just_logged_in = 0;
             if (logged_in) {
                 if (client_manager_send_to_fd(manager, fd,
                                               PROTO_RESP_ERROR "|ALREADY_LOGGED_IN") != ERR_OK) {
@@ -131,6 +141,7 @@ static void *client_thread(void *arg)
 
             int lrc = client_manager_login(manager, fd, name,
                                            session_id, sizeof(session_id));
+            int just_logged_in = 0;
             if (lrc == ERR_OK) {
                 logged_in = 1;
                 just_logged_in = 1;
@@ -162,11 +173,10 @@ static void *client_thread(void *arg)
             }
 
             if (just_logged_in) {
-                char notice[PROTO_MAX_LINE_LEN];
-                snprintf(notice, sizeof(notice), "%s|%s_JOIN",
-                         PROTO_RESP_NOTICE, username);
-                client_manager_broadcast(manager, notice, fd);
-                printf("[TCP] 广播上线通知: %s\n", notice);
+                ChatMessage event;
+                chat_message_init(&event, CHAT_MSG_LOGIN, username, "", "");
+                enqueue_event(ctx, &event);
+                printf("[TCP] 上线事件入队: %s\n", username);
             }
             continue;
         }
@@ -187,7 +197,7 @@ static void *client_thread(void *arg)
             continue;
         }
 
-        /* 在线用户列表查询 */
+        /* 在线用户列表查询（直接回复请求者，不经过广播队列） */
         if (strcmp(line, PROTO_CMD_LIST) == 0) {
             char users[PROTO_MAX_LINE_LEN];
             if (client_manager_build_userlist(manager, users, sizeof(users)) != ERR_OK) {
@@ -202,7 +212,7 @@ static void *client_thread(void *arg)
             continue;
         }
 
-        /* 群聊消息：MSG|<内容> -> 广播 MSG|<发送者>|<内容> */
+        /* 群聊消息：MSG|<内容> -> 写入广播队列与日志队列 */
         if (strncmp(line, PROTO_CMD_MSG "|",
                     sizeof(PROTO_CMD_MSG "|") - 1) == 0) {
             const char *content = line + sizeof(PROTO_CMD_MSG "|") - 1;
@@ -213,16 +223,16 @@ static void *client_thread(void *arg)
                 }
                 continue;
             }
-            int n = snprintf(reply, sizeof(reply), "%s|%s|%s",
-                             PROTO_RESP_MSG, username, content);
-            if (n < 0 || (size_t)n > PROTO_MAX_LINE_LEN - 2) {
+            if (strlen(content) >= MAX_MSG_CONTENT_LEN) {
                 if (client_manager_send_to_fd(manager, fd,
-                                              PROTO_RESP_ERROR "|REPLY_TOO_LONG") != ERR_OK) {
+                                              PROTO_RESP_ERROR "|MESSAGE_TOO_LONG") != ERR_OK) {
                     break;
                 }
                 continue;
             }
-            client_manager_broadcast(manager, reply, -1);
+            ChatMessage msg;
+            chat_message_init(&msg, CHAT_MSG_GROUP, username, "", content);
+            enqueue_event(ctx, &msg);
             continue;
         }
 
@@ -234,7 +244,7 @@ static void *client_thread(void *arg)
             continue;
         }
 
-        /* 私聊消息：PRIVATE|<目标>|<内容> -> 仅目标收到 PRIVATE|<发送者>|<内容> */
+        /* 私聊消息：PRIVATE|<目标>|<内容> -> 检查目标后写入广播队列与日志队列 */
         if (strncmp(line, PROTO_CMD_PRIVATE "|",
                     sizeof(PROTO_CMD_PRIVATE "|") - 1) == 0) {
             const char *rest = line + sizeof(PROTO_CMD_PRIVATE "|") - 1;
@@ -259,29 +269,25 @@ static void *client_thread(void *arg)
             memcpy(target, rest, target_len);
             target[target_len] = '\0';
             const char *content = sep + 1;
-
-            int n = snprintf(reply, sizeof(reply), "%s|%s|%s",
-                             PROTO_RESP_PRIVATE, username, content);
-            if (n < 0 || (size_t)n > PROTO_MAX_LINE_LEN - 2) {
+            if (strlen(content) >= MAX_MSG_CONTENT_LEN) {
                 if (client_manager_send_to_fd(manager, fd,
-                                              PROTO_RESP_ERROR "|REPLY_TOO_LONG") != ERR_OK) {
+                                              PROTO_RESP_ERROR "|MESSAGE_TOO_LONG") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+            if (!client_manager_has_user(manager, target)) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|USER_NOT_FOUND") != ERR_OK) {
                     break;
                 }
                 continue;
             }
 
-            int src = client_manager_send_to_user(manager, target, reply);
-            if (src == ERR_USER_NOT_FOUND) {
-                if (client_manager_send_to_fd(manager, fd,
-                                              PROTO_RESP_ERROR "|USER_NOT_FOUND") != ERR_OK) {
-                    break;
-                }
-            } else if (src != ERR_OK) {
-                if (client_manager_send_to_fd(manager, fd,
-                                              PROTO_RESP_ERROR "|SEND_FAILED") != ERR_OK) {
-                    break;
-                }
-            }
+            ChatMessage msg;
+            chat_message_init(&msg, CHAT_MSG_PRIVATE,
+                              username, target, content);
+            enqueue_event(ctx, &msg);
             continue;
         }
 
@@ -302,14 +308,13 @@ static void *client_thread(void *arg)
 
     /* 异常断开或主动退出都会走到这里，统一回收用户与连接资源 */
     if (logged_in) {
-        char notice[PROTO_MAX_LINE_LEN];
         client_manager_logout_by_fd(manager, fd);
         printf("[TCP] 用户 %s 下线 (在线用户数 %d/%d)\n",
                username, client_manager_get_user_count(manager), MAX_CLIENTS);
-        snprintf(notice, sizeof(notice), "%s|%s_LEAVE",
-                 PROTO_RESP_NOTICE, username);
-        client_manager_broadcast(manager, notice, -1);
-        printf("[TCP] 广播下线通知: %s\n", notice);
+        ChatMessage event;
+        chat_message_init(&event, CHAT_MSG_LOGOUT, username, "", "");
+        enqueue_event(ctx, &event);
+        printf("[TCP] 下线事件入队: %s\n", username);
     }
 
     close(fd);
@@ -328,6 +333,8 @@ static void *client_thread(void *arg)
 static void *tcp_accept_thread(void *arg)
 {
     AcceptArg *ctx = (AcceptArg *)arg;
+    ServerContext *server = ctx->server;
+    ClientManager *manager = server->manager;
     ctx->result = ERR_OK;
 
     for (;;) {
@@ -345,7 +352,7 @@ static void *tcp_accept_thread(void *arg)
             break;
         }
 
-        int rc = client_manager_acquire_connection(ctx->manager);
+        int rc = client_manager_acquire_connection(manager);
         if (rc == ERR_CLIENT_FULL) {
             printf("[TCP] 连接数已达上限 %d，拒绝新连接\n", MAX_CLIENTS);
             proto_send_line(client_fd, PROTO_RESP_ERROR "|SERVER_FULL");
@@ -360,13 +367,13 @@ static void *tcp_accept_thread(void *arg)
         ClientArg *client = (ClientArg *)malloc(sizeof(*client));
         if (client == NULL) {
             fprintf(stderr, "[TCP] 内存不足，无法创建客户端线程\n");
-            client_manager_release_connection(ctx->manager);
+            client_manager_release_connection(manager);
             close(client_fd);
             continue;
         }
         client->client_fd = client_fd;
         client->addr = client_addr;
-        client->manager = ctx->manager;
+        client->ctx = server;
 
         pthread_t tid;
         int pthread_rc = pthread_create(&tid, NULL, client_thread, client);
@@ -374,7 +381,7 @@ static void *tcp_accept_thread(void *arg)
             fprintf(stderr, "[TCP] pthread_create 失败: %s\n",
                     strerror(pthread_rc));
             free(client);
-            client_manager_release_connection(ctx->manager);
+            client_manager_release_connection(manager);
             close(client_fd);
             continue;
         }
@@ -393,39 +400,101 @@ static void *tcp_accept_thread(void *arg)
 int tcp_server_run(uint16_t port)
 {
     ClientManager manager;
+    MessageQueue chat_queue;
+    MessageQueue log_queue;
+    Logger logger;
+
     int rc = client_manager_init(&manager);
     if (rc != ERR_OK) {
         fprintf(stderr, "用户管理器初始化失败: %d\n", rc);
         return rc;
     }
+    rc = message_queue_init(&chat_queue);
+    if (rc != ERR_OK) {
+        fprintf(stderr, "广播队列初始化失败: %d\n", rc);
+        client_manager_destroy(&manager);
+        return rc;
+    }
+    rc = message_queue_init(&log_queue);
+    if (rc != ERR_OK) {
+        fprintf(stderr, "日志队列初始化失败: %d\n", rc);
+        message_queue_destroy(&chat_queue);
+        client_manager_destroy(&manager);
+        return rc;
+    }
+    rc = logger_start(&logger, &log_queue, LOG_FILE_PATH);
+    if (rc != ERR_OK) {
+        fprintf(stderr, "日志线程启动失败: %d\n", rc);
+        message_queue_destroy(&log_queue);
+        message_queue_destroy(&chat_queue);
+        client_manager_destroy(&manager);
+        return rc;
+    }
 
     int listen_fd = tcp_server_create_listener(port);
     if (listen_fd < 0) {
+        logger_stop(&logger);
+        message_queue_destroy(&log_queue);
+        message_queue_destroy(&chat_queue);
         client_manager_destroy(&manager);
         return listen_fd;
     }
 
-    printf("[TCP] 服务器监听端口 %u，最大连接数 %d\n",
-           (unsigned int)port, MAX_CLIENTS);
+    ServerContext server_ctx;
+    server_ctx.manager = &manager;
+    server_ctx.chat_queue = &chat_queue;
+    server_ctx.log_queue = &log_queue;
 
-    AcceptArg ctx;
-    ctx.listen_fd = listen_fd;
-    ctx.manager = &manager;
-    ctx.result = ERR_OK;
-
-    pthread_t accept_tid;
-    int pthread_rc = pthread_create(&accept_tid, NULL, tcp_accept_thread, &ctx);
+    pthread_t broadcast_tid;
+    int pthread_rc = pthread_create(&broadcast_tid, NULL,
+                                    broadcast_thread, &server_ctx);
     if (pthread_rc != 0) {
         fprintf(stderr, "pthread_create 失败: %s\n", strerror(pthread_rc));
         close(listen_fd);
+        logger_stop(&logger);
+        message_queue_destroy(&log_queue);
+        message_queue_destroy(&chat_queue);
+        client_manager_destroy(&manager);
+        return ERR_THREAD;
+    }
+
+    printf("[TCP] 服务器监听端口 %u，最大连接数 %d\n",
+           (unsigned int)port, MAX_CLIENTS);
+    printf("[LOG] 日志线程已启动，日志文件: %s\n", LOG_FILE_PATH);
+
+    AcceptArg accept_ctx;
+    accept_ctx.listen_fd = listen_fd;
+    accept_ctx.server = &server_ctx;
+    accept_ctx.result = ERR_OK;
+
+    pthread_t accept_tid;
+    pthread_rc = pthread_create(&accept_tid, NULL,
+                                tcp_accept_thread, &accept_ctx);
+    if (pthread_rc != 0) {
+        fprintf(stderr, "pthread_create 失败: %s\n", strerror(pthread_rc));
+        message_queue_shutdown(&chat_queue);
+        message_queue_shutdown(&log_queue);
+        pthread_join(broadcast_tid, NULL);
+        logger_stop(&logger);
+        close(listen_fd);
+        message_queue_destroy(&log_queue);
+        message_queue_destroy(&chat_queue);
         client_manager_destroy(&manager);
         return ERR_THREAD;
     }
 
     pthread_join(accept_tid, NULL);
-    int result = ctx.result;
+    int result = accept_ctx.result;
+
+    /* 唤醒并回收广播线程与日志线程，再销毁同步对象 */
+    message_queue_shutdown(&chat_queue);
+    message_queue_shutdown(&log_queue);
+    pthread_join(broadcast_tid, NULL);
+    logger_stop(&logger);
 
     close(listen_fd);
+    message_queue_destroy(&log_queue);
+    message_queue_destroy(&chat_queue);
     client_manager_destroy(&manager);
     return result;
 }

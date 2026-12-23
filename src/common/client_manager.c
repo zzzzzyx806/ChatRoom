@@ -283,6 +283,51 @@ int client_manager_broadcast(ClientManager *manager,
     return ERR_OK;
 }
 
+int client_manager_broadcast_except_user(ClientManager *manager,
+                                         const char *line,
+                                         const char *exclude_username)
+{
+    if (manager == NULL || line == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *client = &manager->clients[i];
+        if (!client->in_use) {
+            continue;
+        }
+        if (exclude_username != NULL &&
+            strcmp(client->username, exclude_username) == 0) {
+            continue;
+        }
+        pthread_mutex_lock(&client->send_mutex);
+        proto_send_line(client->client_fd, line);
+        pthread_mutex_unlock(&client->send_mutex);
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return ERR_OK;
+}
+
+int client_manager_has_user(ClientManager *manager, const char *username)
+{
+    if (manager == NULL || username == NULL) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    int found = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (manager->clients[i].in_use &&
+            strcmp(manager->clients[i].username, username) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return found;
+}
+
 int client_manager_build_userlist(ClientManager *manager,
                                   char *out, size_t out_size)
 {

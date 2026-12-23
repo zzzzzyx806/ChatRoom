@@ -77,6 +77,14 @@ int client_manager_send_to_fd(ClientManager *manager,
 int client_manager_broadcast(ClientManager *manager,
                              const char *line, int exclude_fd);
 
+/* 向除指定用户名外的所有在线用户广播一行消息（用于上线通知） */
+int client_manager_broadcast_except_user(ClientManager *manager,
+                                         const char *line,
+                                         const char *exclude_username);
+
+/* 判断指定用户名的用户是否在线 */
+int client_manager_has_user(ClientManager *manager, const char *username);
+
 /* 生成逗号分隔的在线用户名列表，例如 "Alice,Bob,Charlie" */
 int client_manager_build_userlist(ClientManager *manager,
                                   char *out, size_t out_size);

@@ -26,9 +26,9 @@ ChatRoom/
 │   └── logger.h          日志模块
 ├── src/
 │   ├── main.c            服务端入口
-│   ├── server/           服务端实现（tcp_server.c）
+│   ├── server/           服务端实现（tcp_server.c、broadcast.c、logger.c）
 │   ├── client/           客户端实现（main.c）
-│   └── common/           公共模块实现（protocol.c、client_manager.c）
+│   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c）
 ├── scripts/              启动/测试脚本
 ├── logs/                 运行日志目录
 ├── Makefile
@@ -94,9 +94,18 @@ make clean      # 清理可执行文件
 - 未登录发送业务消息：`ERROR|NOT_LOGGED_IN`
 - 超长消息（超过 2046 字节）：`ERROR|LINE_TOO_LONG`
 
+## 并发模型与日志（Phase 5）
+
+- **客户端处理线程**：解析请求并将事件写入队列，不直接进行群聊/私聊/上下线通知的网络发送
+- **广播队列 + 广播线程**：`MessageQueue`（容量 100 的循环队列，`pthread_mutex_t` + `not_empty`/`not_full` 条件变量）；广播线程从队列取出 `ChatMessage`，查找目标用户（群聊广播 / 私聊按用户名定向 / 上下线通知），通过每个客户端的 `send_mutex` 保证并发发送不交错；发送失败写入日志队列
+- **日志队列 + 日志线程**：日志线程从独立日志队列读取事件，追加写入 `logs/chatroom.log`（每次写入后刷新），记录聊天记录、上线记录、下线记录和系统事件
+- **队列同步语义**：队列满时生产者等待 `not_full`，队列空时消费者等待 `not_empty`，入队/出队调用 `pthread_cond_signal` 唤醒对方；退出时 `message_queue_shutdown()` 使用 `pthread_cond_broadcast` 唤醒所有阻塞线程，待线程 `pthread_join` 后再销毁同步对象
+- 服务端启动后会在当前工作目录创建 `logs/` 并写入 `chatroom.log`
+
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
 - Phase 2：TCP 基础通信完成（服务端 socket/bind/listen/accept/recv/send 与断开处理；客户端 socket/connect/fgets/send/recv 与主动退出；基于 `\n` 分帧的完整消息读取，支持粘包、拆包与超长行丢弃）。
 - Phase 3：TCP 多客户端并发完成（TCP 监听线程 + 每连接一个客户端处理线程，线程 detached 自动回收；`ClientArg` 线程参数结构体；线程安全用户管理器实现连接数统计、最大 10 连接限制、重复用户名检测；主动退出与异常断开的统一清理）。
 - Phase 4：聊天室核心业务完成（用户登录/退出、群聊广播、定向私聊、在线用户列表、上线/下线通知、服务端识别发送者与私聊目标、非法消息错误处理；客户端增加 TCP 接收线程实现异步接收）。
+- Phase 5：消息队列与线程同步完成（`ChatMessage`/`MessageQueue` 循环队列，队列满/空阻塞处理，`pthread_mutex_t` + 条件变量同步，`pthread_cond_signal` 唤醒消费/生产，`pthread_cond_broadcast` 退出唤醒；广播队列与广播线程完成目标查找、定向/广播发送与失败日志；日志队列与日志线程完成聊天记录、上线/下线记录落盘）。
