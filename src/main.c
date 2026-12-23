@@ -5,12 +5,15 @@
 #include "tcp_server.h"
 
 /*
- * 服务端入口（Phase 2）。
+ * 服务端入口（Phase 3）。
  * 用法：./chat_server [port]
  * 后续阶段将在此实现主进程 fork/监控与 chat_core 工作子进程逻辑。
  */
 int main(int argc, char *argv[])
 {
+    /* 使输出在重定向到文件时也按行刷新，便于观察运行日志 */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     uint16_t port = TCP_PORT;
 
     if (argc > 2) {

@@ -1,4 +1,4 @@
-﻿#ifndef CHATROOM_COMMON_H
+#ifndef CHATROOM_COMMON_H
 #define CHATROOM_COMMON_H
 
 /*
@@ -11,7 +11,7 @@
 
 /* ========================= 容量与长度 ========================= */
 
-#define MAX_CLIENTS          50     /* 最大在线客户端数 */
+#define MAX_CLIENTS          10     /* 最大连接数/在线客户端数 */
 #define MAX_USERNAME_LEN     32     /* 用户名缓冲区大小（含 '\0'） */
 #define MAX_SESSION_ID_LEN   64     /* 会话标识缓冲区大小（含 '\0'） */
 #define MAX_MSG_CONTENT_LEN  1024   /* 聊天内容缓冲区大小（含 '\0'） */
@@ -62,6 +62,7 @@ typedef enum {
     ERR_THREAD          = -17,  /* 线程创建或回收失败 */
     ERR_IO              = -18,  /* 文件 I/O 失败 */
     ERR_SHUTDOWN        = -19,  /* 服务正在关闭 */
+    ERR_MUTEX           = -20,  /* 互斥锁初始化/销毁失败 */
     ERR_UNKNOWN         = -99   /* 未知错误 */
 } ErrorCode;
 

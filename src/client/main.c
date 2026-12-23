@@ -11,23 +11,35 @@
 #include "protocol.h"
 
 /*
- * 客户端入口（Phase 2）。
- * 用法：./chat_client [ip] [port]
+ * 客户端入口（Phase 3）。
+ * 用法：./chat_client [ip] [port] [username]
+ * 未提供 username 时会在连接后提示输入。
  * 输入 quit 或 EOF 主动断开连接。
  */
+
+static void strip_newline(char *s)
+{
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) {
+        s[--len] = '\0';
+    }
+}
+
 int main(int argc, char *argv[])
 {
     const char *server_ip = "127.0.0.1";
     uint16_t port = TCP_PORT;
+    const char *username = NULL;
+    char username_buf[MAX_USERNAME_LEN];
 
-    if (argc > 3) {
-        fprintf(stderr, "用法: %s [ip] [port]\n", argv[0]);
+    if (argc > 4) {
+        fprintf(stderr, "用法: %s [ip] [port] [username]\n", argv[0]);
         return EXIT_FAILURE;
     }
     if (argc >= 2) {
         server_ip = argv[1];
     }
-    if (argc == 3) {
+    if (argc >= 3) {
         char *end = NULL;
         long value = strtol(argv[2], &end, 10);
         if (end == argv[2] || *end != '\0' || value < 1 || value > 65535) {
@@ -35,6 +47,13 @@ int main(int argc, char *argv[])
             return EXIT_FAILURE;
         }
         port = (uint16_t)value;
+    }
+    if (argc == 4) {
+        username = argv[3];
+        if (username[0] == '\0' || strlen(username) >= MAX_USERNAME_LEN) {
+            fprintf(stderr, "用户名长度需为 1~%d 个字符\n", MAX_USERNAME_LEN - 1);
+            return EXIT_FAILURE;
+        }
     }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -59,14 +78,80 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    printf("已连接服务器 %s:%u，输入消息回车发送，输入 quit 退出\n",
-           server_ip, (unsigned int)port);
-
     LineReader reader;
     proto_reader_init(&reader, fd);
 
-    char input[PROTO_MAX_LINE_LEN];
     char reply[PROTO_MAX_LINE_LEN];
+    char frame[PROTO_MAX_LINE_LEN];
+
+    if (username == NULL) {
+        printf("请输入用户名: ");
+        fflush(stdout);
+        if (fgets(username_buf, sizeof(username_buf), stdin) == NULL) {
+            printf("\n未输入用户名，退出\n");
+            close(fd);
+            return EXIT_FAILURE;
+        }
+        if (strchr(username_buf, '\n') == NULL && !feof(stdin)) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) {
+            }
+            fprintf(stderr, "用户名过长，最多 %d 个字符\n", MAX_USERNAME_LEN - 1);
+            close(fd);
+            return EXIT_FAILURE;
+        }
+        strip_newline(username_buf);
+        if (username_buf[0] == '\0') {
+            fprintf(stderr, "用户名不能为空\n");
+            close(fd);
+            return EXIT_FAILURE;
+        }
+        username = username_buf;
+    }
+
+    /* 先完成 TCP 登录，再进入消息循环 */
+    snprintf(frame, sizeof(frame), "%s|%s", PROTO_CMD_LOGIN, username);
+    int rc = proto_send_line(fd, frame);
+    if (rc != ERR_OK) {
+        fprintf(stderr, "发送登录请求失败 (%d)\n", rc);
+        close(fd);
+        return EXIT_FAILURE;
+    }
+
+    rc = proto_recv_line(&reader, reply, sizeof(reply));
+    if (rc == 1 && strncmp(reply, PROTO_RESP_LOGIN_OK "|",
+                           sizeof(PROTO_RESP_LOGIN_OK "|") - 1) == 0) {
+        printf("登录成功，欢迎 %s\n", username);
+    } else if (rc == 1 && strncmp(reply, PROTO_RESP_LOGIN_FAIL "|",
+                                  sizeof(PROTO_RESP_LOGIN_FAIL "|") - 1) == 0) {
+        const char *reason = reply + sizeof(PROTO_RESP_LOGIN_FAIL "|") - 1;
+        printf("登录失败: %s\n", reason);
+        close(fd);
+        return EXIT_FAILURE;
+    } else if (rc == 1 && strncmp(reply, PROTO_RESP_ERROR "|",
+                                  sizeof(PROTO_RESP_ERROR "|") - 1) == 0) {
+        const char *reason = reply + sizeof(PROTO_RESP_ERROR "|") - 1;
+        printf("连接被拒绝: %s\n", reason);
+        close(fd);
+        return EXIT_FAILURE;
+    } else if (rc == 0) {
+        printf("服务器已关闭连接\n");
+        close(fd);
+        return EXIT_FAILURE;
+    } else if (rc == ERR_INVALID_PROTO) {
+        printf("服务器登录响应格式错误\n");
+        close(fd);
+        return EXIT_FAILURE;
+    } else {
+        printf("接收登录响应失败 (%d)\n", rc);
+        close(fd);
+        return EXIT_FAILURE;
+    }
+
+    printf("已连接服务器 %s:%u，输入消息回车发送，输入 quit 退出\n",
+           server_ip, (unsigned int)port);
+
+    char input[PROTO_MAX_LINE_LEN];
     int running = 1;
 
     while (running && fgets(input, sizeof(input), stdin) != NULL) {
@@ -91,7 +176,7 @@ int main(int argc, char *argv[])
         }
 
         if (strcmp(input, "quit") == 0 || strcmp(input, PROTO_CMD_QUIT) == 0) {
-            int rc = proto_send_line(fd, PROTO_CMD_QUIT);
+            rc = proto_send_line(fd, PROTO_CMD_QUIT);
             if (rc == ERR_OK) {
                 rc = proto_recv_line(&reader, reply, sizeof(reply));
                 if (rc == 1) {
@@ -103,7 +188,7 @@ int main(int argc, char *argv[])
             break;
         }
 
-        int rc = proto_send_line(fd, input);
+        rc = proto_send_line(fd, input);
         if (rc != ERR_OK) {
             printf("发送失败 (%d)，连接已断开\n", rc);
             break;

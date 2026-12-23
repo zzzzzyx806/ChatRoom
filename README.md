@@ -28,7 +28,7 @@ ChatRoom/
 │   ├── main.c            服务端入口
 │   ├── server/           服务端实现（tcp_server.c）
 │   ├── client/           客户端实现（main.c）
-│   └── common/           公共模块实现（protocol.c）
+│   └── common/           公共模块实现（protocol.c、client_manager.c）
 ├── scripts/              启动/测试脚本
 ├── logs/                 运行日志目录
 ├── Makefile
@@ -39,7 +39,7 @@ ChatRoom/
 
 | 项目 | 取值 | 说明 |
 | --- | --- | --- |
-| `MAX_CLIENTS` | 50 | 最大在线客户端数 |
+| `MAX_CLIENTS` | 10 | 最大连接数/在线客户端数 |
 | `MAX_USERNAME_LEN` | 32 | 用户名缓冲区大小（含 `\0`） |
 | `MAX_SESSION_ID_LEN` | 64 | 会话标识缓冲区大小（含 `\0`） |
 | `MAX_MSG_CONTENT_LEN` | 1024 | 聊天内容缓冲区大小（含 `\0`） |
@@ -64,16 +64,23 @@ make client     # 仅构建客户端
 make clean      # 清理可执行文件
 ```
 
-## 运行（Phase 2 基础通信）
+## 运行（Phase 3 多客户端并发）
 
 ```bash
-./chat_server [port]            # 默认监听 TCP 9000
-./chat_client [ip] [port]       # 默认连接 127.0.0.1:9000
+./chat_server [port]                    # 默认监听 TCP 9000，最大连接数 10
+./chat_client [ip] [port] [username]    # 默认连接 127.0.0.1:9000；未提供 username 时会提示输入
 ```
 
-客户端输入消息回车发送，服务器回复 `ECHO|<消息>`；输入 `quit` 或 EOF（Ctrl+D）主动断开，服务器回复 `BYE` 后关闭连接。超长消息（超过 2046 字节）服务器回复 `ERROR|LINE_TOO_LONG` 并继续处理后续消息。
+客户端连接后先发送 `LOGIN|<username>` 完成登录：
+
+- 成功：服务器回复 `LOGIN_OK|<session_id>`
+- 重复用户名：服务器回复 `LOGIN_FAIL|USERNAME_EXISTS`，客户端提示登录失败并退出
+- 连接数已满（10 个）：服务器回复 `ERROR|SERVER_FULL` 并关闭连接
+
+登录后输入消息回车发送，服务器回复 `ECHO|<消息>`；输入 `quit` 或 EOF（Ctrl+D）主动断开，服务器回复 `BYE` 后关闭连接。超长消息（超过 2046 字节）服务器回复 `ERROR|LINE_TOO_LONG` 并继续处理后续消息。
 
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
 - Phase 2：TCP 基础通信完成（服务端 socket/bind/listen/accept/recv/send 与断开处理；客户端 socket/connect/fgets/send/recv 与主动退出；基于 `\n` 分帧的完整消息读取，支持粘包、拆包与超长行丢弃）。
+- Phase 3：TCP 多客户端并发完成（TCP 监听线程 + 每连接一个客户端处理线程，线程 detached 自动回收；`ClientArg` 线程参数结构体；线程安全用户管理器实现连接数统计、最大 10 连接限制、重复用户名检测；主动退出与异常断开的统一清理）。
