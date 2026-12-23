@@ -27,9 +27,9 @@ ChatRoom/
 │   └── chat_core.h       工作子进程核心入口
 ├── src/
 │   ├── main.c            服务端主进程入口（fork/waitpid/信号监控/自动重启）
-│   ├── server/           服务端实现（tcp_server.c、chat_core.c、broadcast.c、logger.c）
-│   ├── client/           客户端实现（main.c）
-│   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c）
+│   ├── server/           服务端实现（tcp_server.c、udp_server.c、chat_core.c、broadcast.c、logger.c）
+│   ├── client/           客户端实现（main.c、udp_client.c）
+│   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c、time_util.c）
 ├── scripts/              启动/测试脚本
 ├── logs/                 运行日志目录
 ├── Makefile
@@ -108,7 +108,7 @@ make clean      # 清理可执行文件
 ```text
 主进程 main()                        工作子进程 chat_core()
   ├── fork() 创建子进程               ├── 初始化用户管理器/广播队列/日志队列
-  ├── waitpid() 监控子进程            ├── 创建广播线程、日志线程、TCP 监听线程
+  ├── waitpid() 监控子进程            ├── 创建广播/日志/UDP 接收/心跳检测/TCP 监听线程
   ├── 正常退出判断（exit=0 不重启）    └── tcp_server_run() 持续服务
   ├── 异常退出判断（非 0 退出/信号终止）
   ├── 等待 2 秒后自动重启（最多 3 次）
@@ -119,6 +119,13 @@ make clean      # 清理可执行文件
 - 子进程异常退出（如被 `kill -9`）后，主进程按 `CHILD_RESTART_INTERVAL_SEC=2` 秒间隔自动重启，累计达到 `CHILD_MAX_RESTARTS=3` 次后放弃并返回失败
 - 收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时，主进程终止并回收子进程后正常退出，不触发重启
 
+## UDP 心跳与掉线检测（Phase 7 / 6.1~6.3）
+
+- **服务端 UDP 模块** `udp_server.c`：创建 UDP Socket 并绑定 `UDP_PORT=9001`；`udp_recv_thread` 使用 `recvfrom()` 接收 `HEARTBEAT|<session_id>`，解析后通过 `client_manager_update_heartbeat()` 验证 `session_id`，更新该用户最后心跳时间（`CLOCK_MONOTONIC` 毫秒）、保存客户端 UDP 地址并回复 `HEARTBEAT_OK`；无效 `session_id` 或非法格式心跳直接忽略
+- **心跳检测线程** `udp_heartbeat_check_thread`：每 `HEARTBEAT_CHECK_INTERVAL_SEC=2` 秒检查在线用户；超过 `HEARTBEAT_TIMEOUT_SEC=15` 秒无心跳标记为疑似掉线并记录系统日志；再经过 `HEARTBEAT_GRACE_SEC=10` 秒宽限期仍无心跳则确认离线，清理用户槽位、`shutdown` 该用户 TCP 连接，并将 `CHAT_MSG_LOGOUT` 离线事件放入广播队列与日志队列，向其他在线用户广播 `NOTICE|<username>_LEAVE`
+- **客户端 UDP 模块** `udp_client.c`：登录成功后从 `LOGIN_OK|<session_id>` 提取 `session_id`，创建独立 UDP Socket 与心跳线程，立即发送一次心跳，之后每 `HEARTBEAT_INTERVAL_SEC=5` 秒发送一次；退出时设置 `running` 退出标志，`pthread_join` 回收心跳线程后关闭 UDP Socket
+- **防重复下线事件**：TCP 处理线程发现用户已被心跳检测清理时不会再次广播下线通知
+
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
@@ -127,3 +134,4 @@ make clean      # 清理可执行文件
 - Phase 4：聊天室核心业务完成（用户登录/退出、群聊广播、定向私聊、在线用户列表、上线/下线通知、服务端识别发送者与私聊目标、非法消息错误处理；客户端增加 TCP 接收线程实现异步接收）。
 - Phase 5：消息队列与线程同步完成（`ChatMessage`/`MessageQueue` 循环队列，队列满/空阻塞处理，`pthread_mutex_t` + 条件变量同步，`pthread_cond_signal` 唤醒消费/生产，`pthread_cond_broadcast` 退出唤醒；广播队列与广播线程完成目标查找、定向/广播发送与失败日志；日志队列与日志线程完成聊天记录、上线/下线记录落盘）。
 - Phase 6：多进程架构完成（主进程 `fork()` 创建工作子进程执行 `chat_core()`；`waitpid()` 监控并区分正常/异常退出；异常退出按间隔自动重启并限制重启次数；捕获 `SIGINT`/`SIGTERM` 终止回收子进程后正常退出；先创建子进程再在子进程内创建线程）。
+- Phase 7：UDP 心跳与掉线检测完成（服务端 UDP Socket 绑定 9001、UDP 接收线程解析并验证 `session_id` 心跳、更新 `CLOCK_MONOTONIC` 最后心跳时间并保存客户端 UDP 地址；心跳检测线程每 2 秒检查，超 15 秒标记疑似掉线、再宽限 10 秒确认离线并清理用户，通过广播队列通知其他在线用户；客户端登录后启动 UDP 心跳线程每 5 秒发送心跳，退出时置位退出标志、回收线程并关闭 UDP Socket）。

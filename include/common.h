@@ -1,6 +1,8 @@
 #ifndef CHATROOM_COMMON_H
 #define CHATROOM_COMMON_H
 
+#include <stdint.h>
+
 /*
  * 公共定义：
  *   - 容量与长度宏
@@ -70,5 +72,8 @@ typedef enum {
     ERR_MUTEX           = -20,  /* 互斥锁初始化/销毁失败 */
     ERR_UNKNOWN         = -99   /* 未知错误 */
 } ErrorCode;
+
+/* 返回 CLOCK_MONOTONIC 单调时钟毫秒数，失败返回 -1（用于心跳时间计算） */
+int64_t monotonic_now_ms(void);
 
 #endif /* CHATROOM_COMMON_H */

@@ -15,6 +15,7 @@
 #include "message_queue.h"
 #include "protocol.h"
 #include "server.h"
+#include "udp_server.h"
 
 typedef struct {
     int listen_fd;
@@ -308,13 +309,20 @@ static void *client_thread(void *arg)
 
     /* 异常断开或主动退出都会走到这里，统一回收用户与连接资源 */
     if (logged_in) {
-        client_manager_logout_by_fd(manager, fd);
-        printf("[TCP] 用户 %s 下线 (在线用户数 %d/%d)\n",
-               username, client_manager_get_user_count(manager), MAX_CLIENTS);
-        ChatMessage event;
-        chat_message_init(&event, CHAT_MSG_LOGOUT, username, "", "");
-        enqueue_event(ctx, &event);
-        printf("[TCP] 下线事件入队: %s\n", username);
+        int removed = client_manager_logout_by_fd(manager, fd);
+        if (removed) {
+            printf("[TCP] 用户 %s 下线 (在线用户数 %d/%d)\n",
+                   username, client_manager_get_user_count(manager),
+                   MAX_CLIENTS);
+            ChatMessage event;
+            chat_message_init(&event, CHAT_MSG_LOGOUT, username, "", "");
+            enqueue_event(ctx, &event);
+            printf("[TCP] 下线事件入队: %s\n", username);
+        } else {
+            /* 用户已被心跳检测线程清理，避免重复广播下线事件 */
+            printf("[TCP] 用户 %s 已由心跳检测清理，跳过重复下线事件\n",
+                   username);
+        }
     }
 
     close(fd);
@@ -462,6 +470,22 @@ int tcp_server_run(uint16_t port)
            (unsigned int)port, MAX_CLIENTS);
     printf("[LOG] 日志线程已启动，日志文件: %s\n", LOG_FILE_PATH);
 
+    /* 启动服务端 UDP 模块：UDP Socket + 心跳接收线程 + 心跳检测线程 */
+    UdpServer udp;
+    int udp_rc = udp_server_start(&udp, &server_ctx, UDP_PORT);
+    if (udp_rc != ERR_OK) {
+        fprintf(stderr, "UDP 服务启动失败: %d\n", udp_rc);
+        message_queue_shutdown(&chat_queue);
+        message_queue_shutdown(&log_queue);
+        pthread_join(broadcast_tid, NULL);
+        logger_stop(&logger);
+        close(listen_fd);
+        message_queue_destroy(&log_queue);
+        message_queue_destroy(&chat_queue);
+        client_manager_destroy(&manager);
+        return udp_rc;
+    }
+
     AcceptArg accept_ctx;
     accept_ctx.listen_fd = listen_fd;
     accept_ctx.server = &server_ctx;
@@ -472,6 +496,7 @@ int tcp_server_run(uint16_t port)
                                 tcp_accept_thread, &accept_ctx);
     if (pthread_rc != 0) {
         fprintf(stderr, "pthread_create 失败: %s\n", strerror(pthread_rc));
+        udp_server_stop(&udp);
         message_queue_shutdown(&chat_queue);
         message_queue_shutdown(&log_queue);
         pthread_join(broadcast_tid, NULL);
@@ -486,7 +511,8 @@ int tcp_server_run(uint16_t port)
     pthread_join(accept_tid, NULL);
     int result = accept_ctx.result;
 
-    /* 唤醒并回收广播线程与日志线程，再销毁同步对象 */
+    /* 先停止 UDP 线程，再唤醒并回收广播线程与日志线程，最后销毁同步对象 */
+    udp_server_stop(&udp);
     message_queue_shutdown(&chat_queue);
     message_queue_shutdown(&log_queue);
     pthread_join(broadcast_tid, NULL);

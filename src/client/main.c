@@ -10,11 +10,13 @@
 
 #include "common.h"
 #include "protocol.h"
+#include "udp_client.h"
 
 /*
- * 客户端入口（Phase 4）。
+ * 客户端入口（Phase 7）。
  * 用法：./chat_client [ip] [port] [username]
- * 主线程负责键盘输入与发送，TCP 接收线程负责异步接收并显示服务器消息。
+ * 主线程负责键盘输入与发送，TCP 接收线程负责异步接收并显示服务器消息，
+ * UDP 心跳线程负责每 5 秒发送 HEARTBEAT|<session_id>。
  * 输入 quit 或 EOF 主动断开连接。
  */
 
@@ -163,6 +165,7 @@ int main(int argc, char *argv[])
 
     char reply[PROTO_MAX_LINE_LEN];
     char frame[PROTO_MAX_LINE_LEN];
+    char session_id[MAX_SESSION_ID_LEN];
 
     if (username == NULL) {
         printf("请输入用户名: ");
@@ -199,6 +202,14 @@ int main(int argc, char *argv[])
     rc = proto_recv_line(&ctx.reader, reply, sizeof(reply));
     if (rc == 1 && strncmp(reply, PROTO_RESP_LOGIN_OK "|",
                            sizeof(PROTO_RESP_LOGIN_OK "|") - 1) == 0) {
+        /* 保存登录成功后服务器分配的 session_id，用于 UDP 心跳验证 */
+        const char *sid = reply + sizeof(PROTO_RESP_LOGIN_OK "|") - 1;
+        if (sid[0] == '\0' || strlen(sid) >= sizeof(session_id)) {
+            printf("登录响应中的 session_id 无效\n");
+            close(fd);
+            return EXIT_FAILURE;
+        }
+        snprintf(session_id, sizeof(session_id), "%s", sid);
         printf("登录成功，欢迎 %s\n", username);
     } else if (rc == 1 && strncmp(reply, PROTO_RESP_LOGIN_FAIL "|",
                                   sizeof(PROTO_RESP_LOGIN_FAIL "|") - 1) == 0) {
@@ -227,6 +238,19 @@ int main(int argc, char *argv[])
     }
 
     printf("已连接服务器 %s:%u\n", server_ip, (unsigned int)port);
+
+    /* 登录成功后启动 UDP 心跳线程（每 5 秒发送 HEARTBEAT|<session_id>） */
+    UdpHeartbeat heartbeat;
+    int heartbeat_started = 0;
+    rc = udp_client_start(&heartbeat, server_ip, UDP_PORT, session_id);
+    if (rc != ERR_OK) {
+        fprintf(stderr, "UDP 心跳启动失败 (%d)\n", rc);
+        close(fd);
+        return EXIT_FAILURE;
+    }
+    heartbeat_started = 1;
+    printf("UDP 心跳已启动（每 %d 秒发送一次）\n", HEARTBEAT_INTERVAL_SEC);
+
     printf("直接输入内容发送群聊；PRIVATE|用户名|内容 发送私聊；LIST 查看在线用户；quit 退出\n");
     fflush(stdout);
 
@@ -234,6 +258,9 @@ int main(int argc, char *argv[])
     rc = pthread_create(&recv_tid, NULL, recv_thread, &ctx);
     if (rc != 0) {
         fprintf(stderr, "pthread_create 失败: %s\n", strerror(rc));
+        if (heartbeat_started) {
+            udp_client_stop(&heartbeat);
+        }
         close(fd);
         return EXIT_FAILURE;
     }
@@ -295,6 +322,11 @@ int main(int argc, char *argv[])
     if (!sent_quit && feof(stdin) && ctx.connected) {
         /* 输入结束（Ctrl+D）：主动发送 QUIT */
         proto_send_line(fd, PROTO_CMD_QUIT);
+    }
+
+    /* 设置退出标志，回收 UDP 心跳线程并关闭 UDP Socket */
+    if (heartbeat_started) {
+        udp_client_stop(&heartbeat);
     }
 
     pthread_join(recv_tid, NULL);
