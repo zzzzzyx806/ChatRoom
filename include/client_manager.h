@@ -20,6 +20,7 @@ typedef struct {
     int client_fd;                      /* 该用户对应的 TCP Socket */
     char username[MAX_USERNAME_LEN];    /* 用户名 */
     char session_id[MAX_SESSION_ID_LEN];/* 服务器分配的会话标识 */
+    pthread_mutex_t send_mutex;         /* 保护该用户的 TCP 发送操作 */
 } Client;
 
 typedef struct {
@@ -54,5 +55,30 @@ void client_manager_logout_by_fd(ClientManager *manager, int client_fd);
 /* 获取当前已登录用户数 / 当前连接数 */
 int client_manager_get_user_count(ClientManager *manager);
 int client_manager_get_connection_count(ClientManager *manager);
+
+/*
+ * 向指定用户名的在线用户发送一行消息（内部加锁）。
+ * 返回值：ERR_OK / ERR_USER_NOT_FOUND / ERR_SEND 等。
+ */
+int client_manager_send_to_user(ClientManager *manager,
+                                const char *username, const char *line);
+
+/*
+ * 向指定 TCP 连接发送一行消息（已登录用户在 send_mutex 保护下发，
+ * 未登录连接直接发送）。用于客户端处理线程回复自身请求。
+ */
+int client_manager_send_to_fd(ClientManager *manager,
+                              int client_fd, const char *line);
+
+/*
+ * 向所有在线用户广播一行消息；exclude_fd >= 0 时跳过该连接。
+ * 返回 ERR_OK。
+ */
+int client_manager_broadcast(ClientManager *manager,
+                             const char *line, int exclude_fd);
+
+/* 生成逗号分隔的在线用户名列表，例如 "Alice,Bob,Charlie" */
+int client_manager_build_userlist(ClientManager *manager,
+                                  char *out, size_t out_size);
 
 #endif /* CHATROOM_CLIENT_MANAGER_H */

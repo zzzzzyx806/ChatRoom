@@ -5,6 +5,8 @@
 #include <string.h>
 #include <sys/random.h>
 
+#include "protocol.h"
+
 static int generate_session_id(char *out, size_t out_size)
 {
     if (out == NULL || out_size < 33) {
@@ -62,6 +64,16 @@ int client_manager_init(ClientManager *manager)
     if (pthread_mutex_init(&manager->mutex, NULL) != 0) {
         return ERR_MUTEX;
     }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (pthread_mutex_init(&manager->clients[i].send_mutex, NULL) != 0) {
+            for (int j = 0; j < i; j++) {
+                pthread_mutex_destroy(&manager->clients[j].send_mutex);
+            }
+            pthread_mutex_destroy(&manager->mutex);
+            return ERR_MUTEX;
+        }
+        manager->clients[i].client_fd = -1;
+    }
     return ERR_OK;
 }
 
@@ -69,6 +81,9 @@ void client_manager_destroy(ClientManager *manager)
 {
     if (manager == NULL) {
         return;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        pthread_mutex_destroy(&manager->clients[i].send_mutex);
     }
     pthread_mutex_destroy(&manager->mutex);
     memset(manager, 0, sizeof(*manager));
@@ -142,7 +157,6 @@ int client_manager_login(ClientManager *manager, int client_fd,
     }
 
     Client *client = &manager->clients[slot];
-    memset(client, 0, sizeof(*client));
     client->in_use = 1;
     client->client_fd = client_fd;
     snprintf(client->username, sizeof(client->username), "%s", username);
@@ -167,7 +181,10 @@ void client_manager_logout_by_fd(ClientManager *manager, int client_fd)
     for (int i = 0; i < MAX_CLIENTS; i++) {
         Client *client = &manager->clients[i];
         if (client->in_use && client->client_fd == client_fd) {
-            memset(client, 0, sizeof(*client));
+            client->in_use = 0;
+            client->client_fd = -1;
+            client->username[0] = '\0';
+            client->session_id[0] = '\0';
             if (manager->count > 0) {
                 manager->count--;
             }
@@ -197,4 +214,98 @@ int client_manager_get_connection_count(ClientManager *manager)
     int count = manager->connection_count;
     pthread_mutex_unlock(&manager->mutex);
     return count;
+}
+
+int client_manager_send_to_user(ClientManager *manager,
+                                const char *username, const char *line)
+{
+    if (manager == NULL || username == NULL || line == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *client = &manager->clients[i];
+        if (client->in_use && strcmp(client->username, username) == 0) {
+            pthread_mutex_lock(&client->send_mutex);
+            int rc = proto_send_line(client->client_fd, line);
+            pthread_mutex_unlock(&client->send_mutex);
+            pthread_mutex_unlock(&manager->mutex);
+            return rc;
+        }
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return ERR_USER_NOT_FOUND;
+}
+
+int client_manager_send_to_fd(ClientManager *manager,
+                              int client_fd, const char *line)
+{
+    if (manager == NULL || client_fd < 0 || line == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *client = &manager->clients[i];
+        if (client->in_use && client->client_fd == client_fd) {
+            pthread_mutex_lock(&client->send_mutex);
+            int rc = proto_send_line(client_fd, line);
+            pthread_mutex_unlock(&client->send_mutex);
+            pthread_mutex_unlock(&manager->mutex);
+            return rc;
+        }
+    }
+    /* 未登录连接没有共享槽位，不存在其他线程并发写入 */
+    int rc = proto_send_line(client_fd, line);
+    pthread_mutex_unlock(&manager->mutex);
+    return rc;
+}
+
+int client_manager_broadcast(ClientManager *manager,
+                             const char *line, int exclude_fd)
+{
+    if (manager == NULL || line == NULL) {
+        return ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *client = &manager->clients[i];
+        if (!client->in_use || client->client_fd == exclude_fd) {
+            continue;
+        }
+        pthread_mutex_lock(&client->send_mutex);
+        proto_send_line(client->client_fd, line);
+        pthread_mutex_unlock(&client->send_mutex);
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return ERR_OK;
+}
+
+int client_manager_build_userlist(ClientManager *manager,
+                                  char *out, size_t out_size)
+{
+    if (manager == NULL || out == NULL || out_size == 0) {
+        return ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&manager->mutex);
+    size_t used = 0;
+    out[0] = '\0';
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        Client *client = &manager->clients[i];
+        if (!client->in_use) {
+            continue;
+        }
+        int n = snprintf(out + used, out_size - used, "%s%s",
+                         used > 0 ? "," : "", client->username);
+        if (n < 0 || (size_t)n >= out_size - used) {
+            pthread_mutex_unlock(&manager->mutex);
+            return ERR_INVALID_ARG;
+        }
+        used += (size_t)n;
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return ERR_OK;
 }

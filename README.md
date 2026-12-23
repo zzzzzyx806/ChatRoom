@@ -64,7 +64,7 @@ make client     # 仅构建客户端
 make clean      # 清理可执行文件
 ```
 
-## 运行（Phase 3 多客户端并发）
+## 运行（Phase 4 聊天室核心业务）
 
 ```bash
 ./chat_server [port]                    # 默认监听 TCP 9000，最大连接数 10
@@ -73,14 +73,30 @@ make clean      # 清理可执行文件
 
 客户端连接后先发送 `LOGIN|<username>` 完成登录：
 
-- 成功：服务器回复 `LOGIN_OK|<session_id>`
+- 成功：服务器回复 `LOGIN_OK|<session_id>`，并向其他在线用户广播 `NOTICE|<username>_JOIN`
 - 重复用户名：服务器回复 `LOGIN_FAIL|USERNAME_EXISTS`，客户端提示登录失败并退出
 - 连接数已满（10 个）：服务器回复 `ERROR|SERVER_FULL` 并关闭连接
 
-登录后输入消息回车发送，服务器回复 `ECHO|<消息>`；输入 `quit` 或 EOF（Ctrl+D）主动断开，服务器回复 `BYE` 后关闭连接。超长消息（超过 2046 字节）服务器回复 `ERROR|LINE_TOO_LONG` 并继续处理后续消息。
+登录后客户端主线程负责输入发送，TCP 接收线程异步接收并显示服务器推送消息：
+
+| 操作 | 客户端发送 | 服务端响应 |
+| --- | --- | --- |
+| 群聊 | `MSG|<内容>`（客户端直接输入普通文本会自动包装） | 向所有在线用户（含发送者）广播 `MSG|<发送者>|<内容>` |
+| 私聊 | `PRIVATE|<目标用户>|<内容>` | 仅目标用户收到 `PRIVATE|<发送者>|<内容>` |
+| 查询在线用户 | `LIST` | 回复 `USERLIST|<用户1>,<用户2>,...` |
+| 退出 | `QUIT`（或输入 `quit` / EOF） | 回复 `BYE`，并向他人在线用户广播 `NOTICE|<username>_LEAVE` |
+
+非法消息处理（不影响连接继续使用）：
+
+- 未知命令：`ERROR|UNKNOWN_COMMAND`
+- 格式错误（如 `MSG|` 空内容、`PRIVATE|Bob` 缺少内容）：`ERROR|INVALID_FORMAT`
+- 私聊目标不在线：`ERROR|USER_NOT_FOUND`
+- 未登录发送业务消息：`ERROR|NOT_LOGGED_IN`
+- 超长消息（超过 2046 字节）：`ERROR|LINE_TOO_LONG`
 
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
 - Phase 2：TCP 基础通信完成（服务端 socket/bind/listen/accept/recv/send 与断开处理；客户端 socket/connect/fgets/send/recv 与主动退出；基于 `\n` 分帧的完整消息读取，支持粘包、拆包与超长行丢弃）。
 - Phase 3：TCP 多客户端并发完成（TCP 监听线程 + 每连接一个客户端处理线程，线程 detached 自动回收；`ClientArg` 线程参数结构体；线程安全用户管理器实现连接数统计、最大 10 连接限制、重复用户名检测；主动退出与异常断开的统一清理）。
+- Phase 4：聊天室核心业务完成（用户登录/退出、群聊广播、定向私聊、在线用户列表、上线/下线通知、服务端识别发送者与私聊目标、非法消息错误处理；客户端增加 TCP 接收线程实现异步接收）。

@@ -84,6 +84,7 @@ static void *client_thread(void *arg)
     char username[MAX_USERNAME_LEN];
 
     int logged_in = 0;
+    int just_logged_in = 0;
     username[0] = '\0';
 
     for (;;) {
@@ -94,7 +95,8 @@ static void *client_thread(void *arg)
         }
         if (rc == ERR_INVALID_PROTO) {
             printf("[TCP] %s:%u 消息过长，已丢弃\n", ip, client_port);
-            if (proto_send_line(fd, PROTO_RESP_ERROR "|LINE_TOO_LONG") != ERR_OK) {
+            if (client_manager_send_to_fd(manager, fd,
+                                          PROTO_RESP_ERROR "|LINE_TOO_LONG") != ERR_OK) {
                 printf("[TCP] 发送失败，断开 %s:%u\n", ip, client_port);
                 break;
             }
@@ -108,7 +110,7 @@ static void *client_thread(void *arg)
         printf("[TCP] %s:%u 收到: %s\n", ip, client_port, line);
 
         if (strcmp(line, PROTO_CMD_QUIT) == 0) {
-            if (proto_send_line(fd, PROTO_RESP_BYE) != ERR_OK) {
+            if (client_manager_send_to_fd(manager, fd, PROTO_RESP_BYE) != ERR_OK) {
                 printf("[TCP] 回复失败，断开 %s:%u\n", ip, client_port);
             }
             printf("[TCP] 客户端主动退出: %s:%u\n", ip, client_port);
@@ -118,8 +120,10 @@ static void *client_thread(void *arg)
         if (strncmp(line, PROTO_CMD_LOGIN "|",
                     sizeof(PROTO_CMD_LOGIN "|") - 1) == 0) {
             const char *name = line + sizeof(PROTO_CMD_LOGIN "|") - 1;
+            just_logged_in = 0;
             if (logged_in) {
-                if (proto_send_line(fd, PROTO_RESP_ERROR "|ALREADY_LOGGED_IN") != ERR_OK) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|ALREADY_LOGGED_IN") != ERR_OK) {
                     break;
                 }
                 continue;
@@ -129,6 +133,7 @@ static void *client_thread(void *arg)
                                            session_id, sizeof(session_id));
             if (lrc == ERR_OK) {
                 logged_in = 1;
+                just_logged_in = 1;
                 snprintf(username, sizeof(username), "%s", name);
                 printf("[TCP] 用户 %s 登录成功 (在线用户数 %d/%d)\n",
                        username, client_manager_get_user_count(manager),
@@ -151,48 +156,160 @@ static void *client_thread(void *arg)
                          PROTO_RESP_LOGIN_FAIL);
             }
 
-            if (proto_send_line(fd, reply) != ERR_OK) {
+            if (client_manager_send_to_fd(manager, fd, reply) != ERR_OK) {
                 printf("[TCP] 回复失败，断开 %s:%u\n", ip, client_port);
                 break;
+            }
+
+            if (just_logged_in) {
+                char notice[PROTO_MAX_LINE_LEN];
+                snprintf(notice, sizeof(notice), "%s|%s_JOIN",
+                         PROTO_RESP_NOTICE, username);
+                client_manager_broadcast(manager, notice, fd);
+                printf("[TCP] 广播上线通知: %s\n", notice);
             }
             continue;
         }
 
         if (strcmp(line, PROTO_CMD_LOGIN) == 0) {
-            if (proto_send_line(fd, PROTO_RESP_LOGIN_FAIL "|INVALID_USERNAME") != ERR_OK) {
+            if (client_manager_send_to_fd(manager, fd,
+                                          PROTO_RESP_LOGIN_FAIL "|INVALID_USERNAME") != ERR_OK) {
                 break;
             }
             continue;
         }
 
         if (!logged_in) {
-            if (proto_send_line(fd, PROTO_RESP_ERROR "|NOT_LOGGED_IN") != ERR_OK) {
+            if (client_manager_send_to_fd(manager, fd,
+                                          PROTO_RESP_ERROR "|NOT_LOGGED_IN") != ERR_OK) {
                 break;
             }
             continue;
         }
 
-        /* Phase 3 仍使用回显回复；后续阶段将改为消息队列广播 */
-        int n = snprintf(reply, sizeof(reply), "%s|%s",
-                         PROTO_RESP_ECHO, line);
-        if (n < 0 || (size_t)n > PROTO_MAX_LINE_LEN - 2) {
-            if (proto_send_line(fd, PROTO_RESP_ERROR "|REPLY_TOO_LONG") != ERR_OK) {
-                printf("[TCP] 回复失败，断开 %s:%u\n", ip, client_port);
+        /* 在线用户列表查询 */
+        if (strcmp(line, PROTO_CMD_LIST) == 0) {
+            char users[PROTO_MAX_LINE_LEN];
+            if (client_manager_build_userlist(manager, users, sizeof(users)) != ERR_OK) {
+                users[0] = '\0';
+            }
+            snprintf(reply, sizeof(reply), "%s|%s",
+                     PROTO_RESP_USERLIST, users);
+            if (client_manager_send_to_fd(manager, fd, reply) != ERR_OK) {
+                printf("[TCP] 发送失败，断开 %s:%u\n", ip, client_port);
                 break;
             }
             continue;
         }
-        if (proto_send_line(fd, reply) != ERR_OK) {
-            printf("[TCP] 发送失败，断开 %s:%u\n", ip, client_port);
+
+        /* 群聊消息：MSG|<内容> -> 广播 MSG|<发送者>|<内容> */
+        if (strncmp(line, PROTO_CMD_MSG "|",
+                    sizeof(PROTO_CMD_MSG "|") - 1) == 0) {
+            const char *content = line + sizeof(PROTO_CMD_MSG "|") - 1;
+            if (content[0] == '\0') {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|INVALID_FORMAT") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+            int n = snprintf(reply, sizeof(reply), "%s|%s|%s",
+                             PROTO_RESP_MSG, username, content);
+            if (n < 0 || (size_t)n > PROTO_MAX_LINE_LEN - 2) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|REPLY_TOO_LONG") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+            client_manager_broadcast(manager, reply, -1);
+            continue;
+        }
+
+        if (strcmp(line, PROTO_CMD_MSG) == 0) {
+            if (client_manager_send_to_fd(manager, fd,
+                                          PROTO_RESP_ERROR "|INVALID_FORMAT") != ERR_OK) {
+                break;
+            }
+            continue;
+        }
+
+        /* 私聊消息：PRIVATE|<目标>|<内容> -> 仅目标收到 PRIVATE|<发送者>|<内容> */
+        if (strncmp(line, PROTO_CMD_PRIVATE "|",
+                    sizeof(PROTO_CMD_PRIVATE "|") - 1) == 0) {
+            const char *rest = line + sizeof(PROTO_CMD_PRIVATE "|") - 1;
+            const char *sep = strchr(rest, PROTO_FIELD_SEP);
+            if (sep == NULL || sep == rest || sep[1] == '\0') {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|INVALID_FORMAT") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+
+            size_t target_len = (size_t)(sep - rest);
+            if (target_len >= MAX_USERNAME_LEN) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|USER_NOT_FOUND") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+            char target[MAX_USERNAME_LEN];
+            memcpy(target, rest, target_len);
+            target[target_len] = '\0';
+            const char *content = sep + 1;
+
+            int n = snprintf(reply, sizeof(reply), "%s|%s|%s",
+                             PROTO_RESP_PRIVATE, username, content);
+            if (n < 0 || (size_t)n > PROTO_MAX_LINE_LEN - 2) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|REPLY_TOO_LONG") != ERR_OK) {
+                    break;
+                }
+                continue;
+            }
+
+            int src = client_manager_send_to_user(manager, target, reply);
+            if (src == ERR_USER_NOT_FOUND) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|USER_NOT_FOUND") != ERR_OK) {
+                    break;
+                }
+            } else if (src != ERR_OK) {
+                if (client_manager_send_to_fd(manager, fd,
+                                              PROTO_RESP_ERROR "|SEND_FAILED") != ERR_OK) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (strcmp(line, PROTO_CMD_PRIVATE) == 0) {
+            if (client_manager_send_to_fd(manager, fd,
+                                          PROTO_RESP_ERROR "|INVALID_FORMAT") != ERR_OK) {
+                break;
+            }
+            continue;
+        }
+
+        /* 非法/未知消息统一回复错误，不影响连接继续使用 */
+        if (client_manager_send_to_fd(manager, fd,
+                                      PROTO_RESP_ERROR "|UNKNOWN_COMMAND") != ERR_OK) {
             break;
         }
     }
 
     /* 异常断开或主动退出都会走到这里，统一回收用户与连接资源 */
     if (logged_in) {
+        char notice[PROTO_MAX_LINE_LEN];
         client_manager_logout_by_fd(manager, fd);
         printf("[TCP] 用户 %s 下线 (在线用户数 %d/%d)\n",
                username, client_manager_get_user_count(manager), MAX_CLIENTS);
+        snprintf(notice, sizeof(notice), "%s|%s_LEAVE",
+                 PROTO_RESP_NOTICE, username);
+        client_manager_broadcast(manager, notice, -1);
+        printf("[TCP] 广播下线通知: %s\n", notice);
     }
 
     close(fd);

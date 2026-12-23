@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,11 +12,16 @@
 #include "protocol.h"
 
 /*
- * 客户端入口（Phase 3）。
+ * 客户端入口（Phase 4）。
  * 用法：./chat_client [ip] [port] [username]
- * 未提供 username 时会在连接后提示输入。
+ * 主线程负责键盘输入与发送，TCP 接收线程负责异步接收并显示服务器消息。
  * 输入 quit 或 EOF 主动断开连接。
  */
+
+typedef struct {
+    LineReader reader;
+    volatile int connected;
+} RecvContext;
 
 static void strip_newline(char *s)
 {
@@ -25,8 +31,81 @@ static void strip_newline(char *s)
     }
 }
 
+static void print_server_line(const char *line)
+{
+    if (strncmp(line, PROTO_RESP_MSG "|",
+                sizeof(PROTO_RESP_MSG "|") - 1) == 0) {
+        const char *rest = line + sizeof(PROTO_RESP_MSG "|") - 1;
+        const char *sep = strchr(rest, PROTO_FIELD_SEP);
+        if (sep != NULL) {
+            printf("[群聊] %.*s: %s\n", (int)(sep - rest), rest, sep + 1);
+        } else {
+            printf("[群聊] %s\n", rest);
+        }
+    } else if (strncmp(line, PROTO_RESP_PRIVATE "|",
+                       sizeof(PROTO_RESP_PRIVATE "|") - 1) == 0) {
+        const char *rest = line + sizeof(PROTO_RESP_PRIVATE "|") - 1;
+        const char *sep = strchr(rest, PROTO_FIELD_SEP);
+        if (sep != NULL) {
+            printf("[私聊] %.*s: %s\n", (int)(sep - rest), rest, sep + 1);
+        } else {
+            printf("[私聊] %s\n", rest);
+        }
+    } else if (strncmp(line, PROTO_RESP_NOTICE "|",
+                       sizeof(PROTO_RESP_NOTICE "|") - 1) == 0) {
+        printf("[通知] %s\n", line + sizeof(PROTO_RESP_NOTICE "|") - 1);
+    } else if (strncmp(line, PROTO_RESP_USERLIST "|",
+                       sizeof(PROTO_RESP_USERLIST "|") - 1) == 0) {
+        printf("[在线用户] %s\n", line + sizeof(PROTO_RESP_USERLIST "|") - 1);
+    } else if (strncmp(line, PROTO_RESP_ERROR "|",
+                       sizeof(PROTO_RESP_ERROR "|") - 1) == 0) {
+        printf("[错误] %s\n", line + sizeof(PROTO_RESP_ERROR "|") - 1);
+    } else {
+        printf("[服务器] %s\n", line);
+    }
+    fflush(stdout);
+}
+
+static void *recv_thread(void *arg)
+{
+    RecvContext *ctx = (RecvContext *)arg;
+    char line[PROTO_MAX_LINE_LEN];
+
+    for (;;) {
+        int rc = proto_recv_line(&ctx->reader, line, sizeof(line));
+        if (rc == 0) {
+            printf("\n服务器已关闭连接\n");
+            fflush(stdout);
+            break;
+        }
+        if (rc == ERR_INVALID_PROTO) {
+            printf("\n收到超长或格式错误的消息，已忽略\n");
+            fflush(stdout);
+            continue;
+        }
+        if (rc < 0) {
+            printf("\n接收失败 (%d)，连接已断开\n", rc);
+            fflush(stdout);
+            break;
+        }
+        print_server_line(line);
+    }
+
+    ctx->connected = 0;
+    return NULL;
+}
+
+static void free_line_from_stdin(void)
+{
+    int ch;
+    while ((ch = getchar()) != '\n' && ch != EOF) {
+    }
+}
+
 int main(int argc, char *argv[])
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     const char *server_ip = "127.0.0.1";
     uint16_t port = TCP_PORT;
     const char *username = NULL;
@@ -78,8 +157,9 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    LineReader reader;
-    proto_reader_init(&reader, fd);
+    RecvContext ctx;
+    proto_reader_init(&ctx.reader, fd);
+    ctx.connected = 1;
 
     char reply[PROTO_MAX_LINE_LEN];
     char frame[PROTO_MAX_LINE_LEN];
@@ -93,9 +173,7 @@ int main(int argc, char *argv[])
             return EXIT_FAILURE;
         }
         if (strchr(username_buf, '\n') == NULL && !feof(stdin)) {
-            int ch;
-            while ((ch = getchar()) != '\n' && ch != EOF) {
-            }
+            free_line_from_stdin();
             fprintf(stderr, "用户名过长，最多 %d 个字符\n", MAX_USERNAME_LEN - 1);
             close(fd);
             return EXIT_FAILURE;
@@ -109,7 +187,7 @@ int main(int argc, char *argv[])
         username = username_buf;
     }
 
-    /* 先完成 TCP 登录，再进入消息循环 */
+    /* 先完成 TCP 登录，再启动接收线程 */
     snprintf(frame, sizeof(frame), "%s|%s", PROTO_CMD_LOGIN, username);
     int rc = proto_send_line(fd, frame);
     if (rc != ERR_OK) {
@@ -118,7 +196,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    rc = proto_recv_line(&reader, reply, sizeof(reply));
+    rc = proto_recv_line(&ctx.reader, reply, sizeof(reply));
     if (rc == 1 && strncmp(reply, PROTO_RESP_LOGIN_OK "|",
                            sizeof(PROTO_RESP_LOGIN_OK "|") - 1) == 0) {
         printf("登录成功，欢迎 %s\n", username);
@@ -148,22 +226,27 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    printf("已连接服务器 %s:%u，输入消息回车发送，输入 quit 退出\n",
-           server_ip, (unsigned int)port);
+    printf("已连接服务器 %s:%u\n", server_ip, (unsigned int)port);
+    printf("直接输入内容发送群聊；PRIVATE|用户名|内容 发送私聊；LIST 查看在线用户；quit 退出\n");
+    fflush(stdout);
+
+    pthread_t recv_tid;
+    rc = pthread_create(&recv_tid, NULL, recv_thread, &ctx);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create 失败: %s\n", strerror(rc));
+        close(fd);
+        return EXIT_FAILURE;
+    }
 
     char input[PROTO_MAX_LINE_LEN];
-    int running = 1;
+    int sent_quit = 0;
 
-    while (running && fgets(input, sizeof(input), stdin) != NULL) {
+    while (ctx.connected && fgets(input, sizeof(input), stdin) != NULL) {
         size_t len = strlen(input);
-
         if (len > 0 && input[len - 1] == '\n') {
             input[--len] = '\0';
         } else if (!feof(stdin)) {
-            /* 输入超过缓冲区长度：丢弃本行剩余字符 */
-            int ch;
-            while ((ch = getchar()) != '\n' && ch != EOF) {
-            }
+            free_line_from_stdin();
             printf("输入过长，单条消息最多 %d 字节，请重新输入\n",
                    PROTO_MAX_LINE_LEN - 2);
             continue;
@@ -176,44 +259,49 @@ int main(int argc, char *argv[])
         }
 
         if (strcmp(input, "quit") == 0 || strcmp(input, PROTO_CMD_QUIT) == 0) {
-            rc = proto_send_line(fd, PROTO_CMD_QUIT);
-            if (rc == ERR_OK) {
-                rc = proto_recv_line(&reader, reply, sizeof(reply));
-                if (rc == 1) {
-                    printf("服务器回复: %s\n", reply);
-                }
-            }
-            printf("已断开连接\n");
-            running = 0;
+            proto_send_line(fd, PROTO_CMD_QUIT);
+            sent_quit = 1;
             break;
         }
 
-        rc = proto_send_line(fd, input);
+        if (strcmp(input, "LIST") == 0 || strcmp(input, "list") == 0) {
+            snprintf(frame, sizeof(frame), "%s", PROTO_CMD_LIST);
+        } else if (strncmp(input, PROTO_CMD_MSG "|",
+                           sizeof(PROTO_CMD_MSG "|") - 1) == 0 ||
+                   strncmp(input, PROTO_CMD_PRIVATE "|",
+                           sizeof(PROTO_CMD_PRIVATE "|") - 1) == 0) {
+            snprintf(frame, sizeof(frame), "%s", input);
+        } else {
+            /* 普通文本自动作为群聊消息发送 */
+            const size_t prefix_len = sizeof(PROTO_CMD_MSG "|") - 1;
+            if (len + prefix_len > PROTO_MAX_LINE_LEN - 2) {
+                printf("消息过长，单条消息最多 %d 字节，请重新输入\n",
+                       PROTO_MAX_LINE_LEN - 2 - (int)prefix_len);
+                continue;
+            }
+            memcpy(frame, PROTO_CMD_MSG "|", prefix_len);
+            memcpy(frame + prefix_len, input, len + 1);
+        }
+
+        rc = proto_send_line(fd, frame);
         if (rc != ERR_OK) {
             printf("发送失败 (%d)，连接已断开\n", rc);
-            break;
-        }
-
-        rc = proto_recv_line(&reader, reply, sizeof(reply));
-        if (rc == 1) {
-            printf("服务器回复: %s\n", reply);
-        } else if (rc == 0) {
-            printf("服务器已关闭连接\n");
-            break;
-        } else if (rc == ERR_INVALID_PROTO) {
-            printf("服务器回复格式错误或超长，已忽略\n");
-        } else {
-            printf("接收失败 (%d)，连接已断开\n", rc);
+            shutdown(fd, SHUT_RDWR);
+            ctx.connected = 0;
             break;
         }
     }
 
-    if (running && feof(stdin)) {
-        /* 输入结束（Ctrl+D）：主动发送 QUIT 后断开 */
+    if (!sent_quit && feof(stdin) && ctx.connected) {
+        /* 输入结束（Ctrl+D）：主动发送 QUIT */
         proto_send_line(fd, PROTO_CMD_QUIT);
-        printf("输入结束，已断开连接\n");
     }
 
+    pthread_join(recv_tid, NULL);
     close(fd);
+
+    if (sent_quit || feof(stdin)) {
+        printf("已断开连接\n");
+    }
     return EXIT_SUCCESS;
 }
