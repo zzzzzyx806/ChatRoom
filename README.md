@@ -23,10 +23,11 @@ ChatRoom/
 │   ├── message_queue.h   消息队列模块
 │   ├── thread.h          线程 Matrix 管理
 │   ├── sync.h            互斥锁/条件变量封装
-│   └── logger.h          日志模块
+│   ├── logger.h          日志模块
+│   └── chat_core.h       工作子进程核心入口
 ├── src/
-│   ├── main.c            服务端入口
-│   ├── server/           服务端实现（tcp_server.c、broadcast.c、logger.c）
+│   ├── main.c            服务端主进程入口（fork/waitpid/信号监控/自动重启）
+│   ├── server/           服务端实现（tcp_server.c、chat_core.c、broadcast.c、logger.c）
 │   ├── client/           客户端实现（main.c）
 │   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c）
 ├── scripts/              启动/测试脚本
@@ -102,6 +103,22 @@ make clean      # 清理可执行文件
 - **队列同步语义**：队列满时生产者等待 `not_full`，队列空时消费者等待 `not_empty`，入队/出队调用 `pthread_cond_signal` 唤醒对方；退出时 `message_queue_shutdown()` 使用 `pthread_cond_broadcast` 唤醒所有阻塞线程，待线程 `pthread_join` 后再销毁同步对象
 - 服务端启动后会在当前工作目录创建 `logs/` 并写入 `chatroom.log`
 
+## 多进程架构（Phase 6）
+
+```text
+主进程 main()                        工作子进程 chat_core()
+  ├── fork() 创建子进程               ├── 初始化用户管理器/广播队列/日志队列
+  ├── waitpid() 监控子进程            ├── 创建广播线程、日志线程、TCP 监听线程
+  ├── 正常退出判断（exit=0 不重启）    └── tcp_server_run() 持续服务
+  ├── 异常退出判断（非 0 退出/信号终止）
+  ├── 等待 2 秒后自动重启（最多 3 次）
+  └── 处理 SIGINT / SIGTERM：转发 SIGTERM 给子进程，回收后正常退出
+```
+
+- 主进程在 `fork()` 之前不创建任何线程，所有服务线程都在子进程中创建
+- 子进程异常退出（如被 `kill -9`）后，主进程按 `CHILD_RESTART_INTERVAL_SEC=2` 秒间隔自动重启，累计达到 `CHILD_MAX_RESTARTS=3` 次后放弃并返回失败
+- 收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时，主进程终止并回收子进程后正常退出，不触发重启
+
 ## 当前进度
 
 - Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
@@ -109,3 +126,4 @@ make clean      # 清理可执行文件
 - Phase 3：TCP 多客户端并发完成（TCP 监听线程 + 每连接一个客户端处理线程，线程 detached 自动回收；`ClientArg` 线程参数结构体；线程安全用户管理器实现连接数统计、最大 10 连接限制、重复用户名检测；主动退出与异常断开的统一清理）。
 - Phase 4：聊天室核心业务完成（用户登录/退出、群聊广播、定向私聊、在线用户列表、上线/下线通知、服务端识别发送者与私聊目标、非法消息错误处理；客户端增加 TCP 接收线程实现异步接收）。
 - Phase 5：消息队列与线程同步完成（`ChatMessage`/`MessageQueue` 循环队列，队列满/空阻塞处理，`pthread_mutex_t` + 条件变量同步，`pthread_cond_signal` 唤醒消费/生产，`pthread_cond_broadcast` 退出唤醒；广播队列与广播线程完成目标查找、定向/广播发送与失败日志；日志队列与日志线程完成聊天记录、上线/下线记录落盘）。
+- Phase 6：多进程架构完成（主进程 `fork()` 创建工作子进程执行 `chat_core()`；`waitpid()` 监控并区分正常/异常退出；异常退出按间隔自动重启并限制重启次数；捕获 `SIGINT`/`SIGTERM` 终止回收子进程后正常退出；先创建子进程再在子进程内创建线程）。

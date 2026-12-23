@@ -32,6 +32,11 @@
 #define PROTO_MSG_END_STR    "\n"
 #define PROTO_FIELD_SEP      '|'
 
+/* ========================= 多进程监控配置 ========================= */
+
+#define CHILD_MAX_RESTARTS            3   /* 工作子进程最大自动重启次数 */
+#define CHILD_RESTART_INTERVAL_SEC    2   /* 重启等待间隔（秒） */
+
 /* ========================= 心跳与掉线检测 ========================= */
 
 #define HEARTBEAT_INTERVAL_SEC         5   /* 客户端心跳发送周期（秒） */
