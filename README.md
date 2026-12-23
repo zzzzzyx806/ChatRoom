@@ -14,6 +14,7 @@
 ChatRoom/
 ├── include/
 │   ├── common.h          公共宏、错误码、端口、协议分隔符
+│   ├── protocol.h        文本协议定义与行读取器（粘包/拆包处理）
 │   ├── server.h          服务端核心接口
 │   ├── client.h          客户端接口
 │   ├── tcp_server.h      TCP 监听与客户端处理线程
@@ -25,9 +26,9 @@ ChatRoom/
 │   └── logger.h          日志模块
 ├── src/
 │   ├── main.c            服务端入口
-│   ├── server/           服务端实现
-│   ├── client/           客户端实现
-│   └── common/           公共模块实现
+│   ├── server/           服务端实现（tcp_server.c）
+│   ├── client/           客户端实现（main.c）
+│   └── common/           公共模块实现（protocol.c）
 ├── scripts/              启动/测试脚本
 ├── logs/                 运行日志目录
 ├── Makefile
@@ -63,6 +64,16 @@ make client     # 仅构建客户端
 make clean      # 清理可执行文件
 ```
 
+## 运行（Phase 2 基础通信）
+
+```bash
+./chat_server [port]            # 默认监听 TCP 9000
+./chat_client [ip] [port]       # 默认连接 127.0.0.1:9000
+```
+
+客户端输入消息回车发送，服务器回复 `ECHO|<消息>`；输入 `quit` 或 EOF（Ctrl+D）主动断开，服务器回复 `BYE` 后关闭连接。超长消息（超过 2046 字节）服务器回复 `ERROR|LINE_TOO_LONG` 并继续处理后续消息。
+
 ## 当前进度
 
-Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。各模块接口与实现将在后续阶段逐步补充。
+- Phase 1：项目初始化完成（目录骨架、公共定义、Makefile、README）。
+- Phase 2：TCP 基础通信完成（服务端 socket/bind/listen/accept/recv/send 与断开处理；客户端 socket/connect/fgets/send/recv 与主动退出；基于 `\n` 分帧的完整消息读取，支持粘包、拆包与超长行丢弃）。
