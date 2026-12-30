@@ -1,5 +1,5 @@
-#ifndef CHATROOM_UDP_CLIENT_H
-#define CHATROOM_UDP_CLIENT_H
+#ifndef CHATROOM_UDP_HEARTBEAT_H
+#define CHATROOM_UDP_HEARTBEAT_H
 
 #include <netinet/in.h>
 #include <pthread.h>
@@ -8,7 +8,7 @@
 #include "common.h"
 
 /*
- * 客户端 UDP 心跳模块（Phase 7）。
+ * 客户端 UDP 心跳模块。
  * 登录成功后获取 session_id，创建独立 UDP Socket 与心跳线程，
  * 每隔 HEARTBEAT_INTERVAL_SEC (5 秒) 发送一次 HEARTBEAT|<session_id>。
  * 退出时通过 running 标志通知心跳线程结束并关闭 UDP Socket。
@@ -24,10 +24,10 @@ typedef struct {
 } UdpHeartbeat;
 
 /* 创建 UDP Socket 与心跳线程，成功返回 ERR_OK */
-int udp_client_start(UdpHeartbeat *heartbeat, const char *server_ip,
-                     uint16_t udp_port, const char *session_id);
+int udp_heartbeat_start(UdpHeartbeat *heartbeat, const char *server_ip,
+                        uint16_t udp_port, const char *session_id);
 
 /* 设置退出标志，等待心跳线程结束并关闭 UDP Socket */
-void udp_client_stop(UdpHeartbeat *heartbeat);
+void udp_heartbeat_stop(UdpHeartbeat *heartbeat);
 
-#endif /* CHATROOM_UDP_CLIENT_H */
+#endif /* CHATROOM_UDP_HEARTBEAT_H */

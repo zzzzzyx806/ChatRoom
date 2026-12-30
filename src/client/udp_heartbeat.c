@@ -1,4 +1,4 @@
-#include "udp_client.h"
+#include "udp_heartbeat.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -8,8 +8,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "client_ui.h"
 #include "protocol.h"
+#include "terminal_output.h"
 
 /* 以 100ms 为步长等待，便于客户端退出标志置 0 后快速结束线程 */
 static int heartbeat_wait(UdpHeartbeat *heartbeat, int seconds)
@@ -41,7 +41,7 @@ static void *heartbeat_thread(void *arg)
                                   (struct sockaddr *)&heartbeat->server_addr,
                                   sizeof(heartbeat->server_addr));
             if (sent < 0 && errno != EINTR && heartbeat->running) {
-                client_ui_print("[心跳] 发送失败: %s", strerror(errno));
+                terminal_output_print("[心跳] 发送失败: %s", strerror(errno));
             }
         }
 
@@ -52,8 +52,8 @@ static void *heartbeat_thread(void *arg)
     return NULL;
 }
 
-int udp_client_start(UdpHeartbeat *heartbeat, const char *server_ip,
-                     uint16_t udp_port, const char *session_id)
+int udp_heartbeat_start(UdpHeartbeat *heartbeat, const char *server_ip,
+                        uint16_t udp_port, const char *session_id)
 {
     if (heartbeat == NULL || server_ip == NULL || session_id == NULL ||
         session_id[0] == '\0' ||
@@ -97,7 +97,7 @@ int udp_client_start(UdpHeartbeat *heartbeat, const char *server_ip,
     return ERR_OK;
 }
 
-void udp_client_stop(UdpHeartbeat *heartbeat)
+void udp_heartbeat_stop(UdpHeartbeat *heartbeat)
 {
     if (heartbeat == NULL || !heartbeat->started) {
         return;

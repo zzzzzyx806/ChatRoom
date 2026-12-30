@@ -1,4 +1,4 @@
-#include "client_ui.h"
+#include "terminal_output.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -10,7 +10,7 @@ static pthread_mutex_t g_output_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_interactive = 0;   /* 标准输入为终端时才显示提示符 */
 static int g_prompt_shown = 0;
 
-void client_ui_init(void)
+void terminal_output_init(void)
 {
     pthread_mutex_lock(&g_output_mutex);
     g_interactive = isatty(STDIN_FILENO) ? 1 : 0;
@@ -18,7 +18,7 @@ void client_ui_init(void)
     pthread_mutex_unlock(&g_output_mutex);
 }
 
-void client_ui_print(const char *fmt, ...)
+void terminal_output_print(const char *fmt, ...)
 {
     char buf[4096];
     va_list ap;
@@ -40,7 +40,7 @@ void client_ui_print(const char *fmt, ...)
     pthread_mutex_unlock(&g_output_mutex);
 }
 
-void client_ui_prompt(void)
+void terminal_output_prompt(void)
 {
     pthread_mutex_lock(&g_output_mutex);
     if (g_interactive && !g_prompt_shown) {
@@ -51,7 +51,7 @@ void client_ui_prompt(void)
     pthread_mutex_unlock(&g_output_mutex);
 }
 
-void client_ui_input_started(void)
+void terminal_output_input_started(void)
 {
     pthread_mutex_lock(&g_output_mutex);
     g_prompt_shown = 0;

@@ -13,25 +13,65 @@
 ```plaintext
 ChatRoom/
 ├── include/
-│   ├── common.h          公共宏、错误码、端口、协议分隔符
-│   ├── protocol.h        文本协议定义与行读取器（粘包/拆包处理）
-│   ├── server.h          服务端核心接口
-│   ├── client.h          客户端接口
-│   ├── tcp_server.h      TCP 监听与客户端处理线程
-│   ├── udp_server.h      UDP 心跳接收与心跳检测线程
-│   ├── udp_client.h      客户端 UDP 心跳线程
-│   ├── client_ui.h       客户端终端互斥输出与提示符管理
-│   ├── client_manager.h  用户管理模块
-│   ├── message_queue.h   消息队列模块
-│   ├── thread.h          线程 Matrix 管理
-│   ├── sync.h            互斥锁/条件变量封装
-│   ├── logger.h          日志模块
-│   └── chat_core.h       工作子进程核心入口
+│   ├── common.h                      公共宏、错误码、端口、协议分隔符
+│   ├── protocol.h                    文本协议定义与 LineReader（粘包/拆包处理）
+│   ├── message_queue.h               消息队列与 ChatMessage 定义
+│   ├── logger.h                      日志线程与跨进程生命周期日志接口
+│   ├── chat_core.h                   工作子进程核心入口
+│   ├── server_context.h              服务端共享上下文（注册表 + 双队列）
+│   ├── server_supervisor.h           主进程 fork/waitpid/重启/信号监督接口
+│   ├── client_registry.h             客户端注册表：连接计数、登录注销、在线查询
+│   ├── client_messaging.h            客户端消息发送：定向发送与广播
+│   ├── client_heartbeat.h            客户端心跳状态更新与超时检查
+│   ├── tcp_server.h                  TCP 服务端生命周期编排接口
+│   ├── tcp_listener.h                TCP 监听 Socket 与 accept 循环
+│   ├── tcp_client_session.h          TCP 客户端会话线程（登录握手与断开清理）
+│   ├── server_command_dispatcher.h   已登录命令分发（LIST/MSG/PRIVATE）
+│   ├── server_event_publisher.h      事件同时发布到广播队列与日志队列
+│   ├── broadcast_worker.h            广播线程
+│   ├── udp_server.h                  UDP 模块生命周期接口
+│   ├── udp_heartbeat_receiver.h      UDP 心跳接收线程
+│   ├── heartbeat_monitor.h           心跳超时检测线程
+│   ├── client_transport.h            客户端 TCP 连接、登录握手与发送
+│   ├── client_connection_state.h     客户端连接状态（互斥锁 + 条件变量）
+│   ├── tcp_receiver.h                客户端 TCP 接收线程
+│   ├── server_message_printer.h      客户端服务器消息格式化显示
+│   ├── client_command_parser.h       客户端命令纯解析
+│   ├── client_command_runner.h       客户端命令执行与协议发送
+│   ├── terminal_output.h             客户端终端行级互斥输出与提示符
+│   └── udp_heartbeat.h               客户端 UDP 心跳线程
 ├── src/
-│   ├── main.c            服务端主进程入口（fork/waitpid/信号监控/自动重启）
-│   ├── server/           服务端实现（tcp_server.c、udp_server.c、chat_core.c、broadcast.c、logger.c）
-│   ├── client/           客户端实现（main.c、udp_client.c、client_ui.c）
-│   └── common/           公共模块实现（protocol.c、client_manager.c、message_queue.c、time_util.c）
+│   ├── main.c                        服务端入口（参数解析后交由监督模块）
+│   ├── server/
+│   │   ├── server_supervisor.c       主进程监督：fork/waitpid/重启/信号/生命周期日志
+│   │   ├── chat_core.c               工作子进程入口
+│   │   ├── tcp_server.c              TCP 服务端资源初始化与回收编排
+│   │   ├── tcp_listener.c            监听 Socket、accept 循环与连接上限
+│   │   ├── tcp_client_session.c      客户端会话、登录握手、断开清理
+│   │   ├── server_command_dispatcher.c 已登录业务命令处理
+│   │   ├── server_event_publisher.c  双队列事件发布
+│   │   ├── broadcast_worker.c        广播线程
+│   │   ├── udp_server.c              UDP Socket 创建、线程启停与资源回收
+│   │   ├── udp_heartbeat_receiver.c  UDP 心跳接收与 session_id 验证
+│   │   ├── heartbeat_monitor.c       心跳检测与疑似/离线事件入队
+│   │   └── logger.c                  日志线程与日志落盘
+│   ├── client/
+│   │   ├── main.c                    客户端入口、主循环与线程生命周期
+│   │   ├── client_transport.c        TCP 连接、登录握手与发送
+│   │   ├── client_connection_state.c 连接状态同步
+│   │   ├── tcp_receiver.c            TCP 接收线程
+│   │   ├── server_message_printer.c  服务器消息格式化显示
+│   │   ├── client_command_parser.c   客户端命令解析
+│   │   ├── client_command_runner.c   客户端命令执行与本地提示
+│   │   ├── terminal_output.c         终端行级互斥输出与提示符
+│   │   └── udp_heartbeat.c           客户端 UDP 心跳线程
+│   └── common/
+│       ├── protocol.c                文本协议行读写
+│       ├── client_registry.c         用户注册表与登录/注销/查询
+│       ├── client_messaging.c        定向发送与广播
+│       ├── client_heartbeat.c        心跳更新与超时状态迁移
+│       ├── message_queue.c           循环消息队列同步实现
+│       └── time_util.c               CLOCK_MONOTONIC 毫秒时间
 ├── scripts/
 │   ├── start.sh          启动服务器（PID 文件、重复启动检查）
 │   ├── stop.sh           停止服务器（优雅退出、超时强制终止、清理 PID）
@@ -41,6 +81,16 @@ ChatRoom/
 ├── Makefile              分模块编译、头文件依赖、pthread 链接、make all/clean
 └── README.md
 ```
+
+### 模块依赖约定
+
+所有头文件按职责拆分，依赖保持单向，不存在循环依赖：
+
+- **公共基础层**：`common.h` → `protocol.h` / `message_queue.h`；`client_registry.h` 依赖基础类型与 `common.h`；`client_messaging.h`、`client_heartbeat.h` 仅依赖 `client_registry.h`。
+- **服务端上下文与事件**：`server_context.h` 组合 `client_registry.h` 与 `message_queue.h`；`server_event_publisher.h` 仅依赖 `server_context.h`。
+- **服务端 TCP 分层**：`tcp_listener.c` 负责 accept 并调用 `tcp_client_session_start()`；`tcp_client_session.c` 负责登录与连接生命周期，并将已登录命令委托给 `server_command_dispatcher.c`；`tcp_server.c` 仅做整体资源编排。
+- **服务端 UDP 分层**：`udp_server.c` 仅负责 Socket 与线程生命周期；`udp_heartbeat_receiver.c` 负责接收与校验；`heartbeat_monitor.c` 负责超时检测与事件入队。
+- **客户端分层**：`client_transport` 负责连接/登录/发送；`client_connection_state` 负责线程间状态同步；`tcp_receiver` 与 `server_message_printer` 负责接收与显示；`client_command_parser` 只做纯解析，`client_command_runner` 负责校验、发送与本地提示；`terminal_output` 统一终端互斥输出；`udp_heartbeat` 独立管理 UDP 心跳。
 
 ## 公共约定（见 `include/common.h`）
 
@@ -129,14 +179,14 @@ Makefile 采用分模块编译：每个 `.c` 生成 `build/obj/` 下对应的 `.
 
 ## UDP 心跳与掉线检测（Phase 7 / 6.1~6.3）
 
-- **服务端 UDP 模块** `udp_server.c`：创建 UDP Socket 并绑定 `UDP_PORT=9001`；`udp_recv_thread` 使用 `recvfrom()` 接收 `HEARTBEAT|<session_id>`，解析后通过 `client_manager_update_heartbeat()` 验证 `session_id`，更新该用户最后心跳时间（`CLOCK_MONOTONIC` 毫秒）、保存客户端 UDP 地址并回复 `HEARTBEAT_OK`；无效 `session_id` 或非法格式心跳直接忽略
-- **心跳检测线程** `udp_heartbeat_check_thread`：每 `HEARTBEAT_CHECK_INTERVAL_SEC=2` 秒检查在线用户；超过 `HEARTBEAT_TIMEOUT_SEC=15` 秒无心跳标记为疑似掉线并记录系统日志；再经过 `HEARTBEAT_GRACE_SEC=10` 秒宽限期仍无心跳则确认离线，清理用户槽位、`shutdown` 该用户 TCP 连接，并将 `CHAT_MSG_LOGOUT` 离线事件放入广播队列与日志队列，向其他在线用户广播 `NOTICE|<username>_LEAVE`
-- **客户端 UDP 模块** `udp_client.c`：登录成功后从 `LOGIN_OK|<session_id>` 提取 `session_id`，创建独立 UDP Socket 与心跳线程，立即发送一次心跳，之后每 `HEARTBEAT_INTERVAL_SEC=5` 秒发送一次；退出时设置 `running` 退出标志，`pthread_join` 回收心跳线程后关闭 UDP Socket
+- **服务端 UDP 模块**：`udp_server.c` 负责创建 UDP Socket、绑定 `UDP_PORT=9001` 并启停两个线程；`udp_heartbeat_receiver.c` 的接收线程使用 `recvfrom()` 接收 `HEARTBEAT|<session_id>`，通过 `client_heartbeat_update()` 验证 `session_id`，更新该用户最后心跳时间（`CLOCK_MONOTONIC` 毫秒）、保存客户端 UDP 地址并回复 `HEARTBEAT_OK`；无效 `session_id` 或非法格式心跳直接忽略
+- **心跳检测线程** `heartbeat_monitor.c`：每 `HEARTBEAT_CHECK_INTERVAL_SEC=2` 秒调用 `client_heartbeat_check()` 检查在线用户；超过 `HEARTBEAT_TIMEOUT_SEC=15` 秒无心跳标记为疑似掉线并记录系统日志；再经过 `HEARTBEAT_GRACE_SEC=10` 秒宽限期仍无心跳则确认离线，清理用户槽位、`shutdown` 该用户 TCP 连接，并将 `CHAT_MSG_LOGOUT_ABNORMAL` 离线事件放入广播队列与日志队列，向其他在线用户广播 `NOTICE|<username>_LEAVE`
+- **客户端 UDP 模块** `udp_heartbeat.c`：登录成功后从 `LOGIN_OK|<session_id>` 提取 `session_id`，创建独立 UDP Socket 与心跳线程，立即发送一次心跳，之后每 `HEARTBEAT_INTERVAL_SEC=5` 秒发送一次；退出时设置 `running` 退出标志，`pthread_join` 回收心跳线程后关闭 UDP Socket
 - **防重复下线事件**：TCP 处理线程发现用户已被心跳检测清理时不会再次广播下线通知
 
 ## 客户端交互完善（Phase 8）
 
-客户端主线程、TCP 接收线程、UDP 心跳线程全部通过 `client_ui.c` 的行级互斥输出终端内容，避免多线程同时打印造成一行消息交错；交互式终端下维护 `> ` 提示符。
+客户端主线程、TCP 接收线程、UDP 心跳线程全部通过 `terminal_output.c` 的行级互斥输出终端内容，避免多线程同时打印造成一行消息交错；交互式终端下维护 `> ` 提示符。客户端命令由 `client_command_parser.c` 纯解析、`client_command_runner.c` 执行发送与本地提示，`client_transport.c` 负责连接、登录握手与协议发送。
 
 | 客户端命令 | 功能 | 实际发送协议 |
 | --- | --- | --- |
@@ -192,5 +242,6 @@ Shell 脚本位于 `scripts/`，在项目根目录下运行（Windows 检出如�
 - Phase 5：消息队列与线程同步完成（`ChatMessage`/`MessageQueue` 循环队列，队列满/空阻塞处理，`pthread_mutex_t` + 条件变量同步，`pthread_cond_signal` 唤醒消费/生产，`pthread_cond_broadcast` 退出唤醒；广播队列与广播线程完成目标查找、定向/广播发送与失败日志；日志队列与日志线程完成聊天记录、上线/下线记录落盘）。
 - Phase 6：多进程架构完成（主进程 `fork()` 创建工作子进程执行 `chat_core()`；`waitpid()` 监控并区分正常/异常退出；异常退出按间隔自动重启并限制重启次数；捕获 `SIGINT`/`SIGTERM` 终止回收子进程后正常退出；先创建子进程再在子进程内创建线程）。
 - Phase 7：UDP 心跳与掉线检测完成（服务端 UDP Socket 绑定 9001、UDP 接收线程解析并验证 `session_id` 心跳、更新 `CLOCK_MONOTONIC` 最后心跳时间并保存客户端 UDP 地址；心跳检测线程每 2 秒检查，超 15 秒标记疑似掉线、再宽限 10 秒确认离线并清理用户，通过广播队列通知其他在线用户；客户端登录后启动 UDP 心跳线程每 5 秒发送心跳，退出时置位退出标志、回收线程并关闭 UDP Socket）。
-- Phase 8：客户端完善完成（主线程命令交互，TCP 接收线程与 UDP 心跳线程；支持 `/list`、`/all <内容>`、`/to <用户名> <内容>`、`/quit`、`/help` 命令并兼容旧命令；通过 `client_ui.c` 互斥锁统一主线程/接收线程/心跳线程的终端行级输出；连接状态使用互斥锁 + 条件变量同步，主线程使用 `poll()` 超时检测服务器异常断开并快速退出；退出时按顺序停止 UDP 线程、join TCP 接收线程并回收资源）。
+- Phase 8：客户端完善完成（主线程命令交互，TCP 接收线程与 UDP 心跳线程；支持 `/list`、`/all <内容>`、`/to <用户名> <内容>`、`/quit`、`/help` 命令并兼容旧命令；通过 `terminal_output.c` 互斥锁统一主线程/接收线程/心跳线程的终端行级输出；连接状态使用互斥锁 + 条件变量同步，主线程使用 `poll()` 超时检测服务器异常断开并快速退出；退出时按顺序停止 UDP 线程、join TCP 接收线程并回收资源）。
 - Phase 9：日志、Shell 与 Makefile 完成（`start.sh`/`stop.sh`/`status.sh` 实现启动、停止、状态查看与 PID 文件管理，处理重复启动和过期 PID；日志记录服务器启动/关闭、工作子进程异常退出与自动重启、用户登录/正常退出/异常掉线、群聊与私聊消息；Makefile 实现分模块编译、`-MMD -MP` 头文件依赖、pthread 链接、`all`/`clean` 目标）。
+- 模块化重构：按单一职责拆分原有大文件（`tcp_server.c`、`udp_server.c`、`client_manager.c`、`src/main.c`、客户端 `main.c`），服务端拆分为监督、TCP 监听/会话/命令分发、UDP 接收/心跳监控、注册表/消息发送/心跳状态、事件发布与广播模块；客户端拆分为传输、连接状态、接收、消息显示、命令解析/执行、终端输出与 UDP 心跳模块；删除未使用占位头文件，依赖单向无循环；Makefile 与 README 同步更新，完整回归测试通过。
